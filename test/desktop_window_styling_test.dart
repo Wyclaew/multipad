@@ -128,7 +128,16 @@ void main() {
 
       // Brand title & icon
       expect(find.text('MultiPad'), findsOneWidget);
-      expect(find.byIcon(Icons.shield_outlined), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is Image &&
+              w.image is AssetImage &&
+              (w.image as AssetImage).assetName ==
+                  'assets/images/multipad_logo.png',
+        ),
+        findsOneWidget,
+      );
 
       // Height check
       final titleBarFinder = find.byType(DesktopTitleBar);

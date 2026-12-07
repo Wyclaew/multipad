@@ -659,42 +659,48 @@ class _TotpAccountCard extends StatelessWidget {
                     ],
                     const SizedBox(height: 8),
                     if (detailed.isValid)
-                      Row(
-                        children: [
-                          Text(
-                            detailed.formattedCode,
-                            style: TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 26,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 2.2,
-                              color: isUrgent
-                                  ? Colors.redAccent
-                                  : theme.colorScheme.primary,
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              detailed.formattedCode,
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 26,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 2.2,
+                                color: isUrgent
+                                    ? Colors.redAccent
+                                    : theme.colorScheme.primary,
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 10),
-                          if (detailed.algorithm != TotpAlgorithm.sha1 ||
-                              detailed.digits != 6 ||
-                              detailed.period != 30)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: theme.colorScheme.surfaceContainerHighest,
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                '${detailed.algorithm.uriName}•${detailed.period}s',
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  color: theme.hintColor,
+                            if (detailed.algorithm != TotpAlgorithm.sha1 ||
+                                detailed.digits != 6 ||
+                                detailed.period != 30) ...[
+                              const SizedBox(width: 10),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: theme.colorScheme.surfaceContainerHighest,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  '${detailed.algorithm.uriName}•${detailed.period}s',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    color: theme.hintColor,
+                                  ),
                                 ),
                               ),
-                            ),
-                        ],
+                            ],
+                          ],
+                        ),
                       )
                     else
                       Text(
@@ -1130,15 +1136,19 @@ class _AddSingleTotpSheetState extends State<_AddSingleTotpSheet> {
                       child: DropdownButtonFormField<TotpAlgorithm>(
                         key: ValueKey(_algorithm),
                         initialValue: _algorithm,
-                        decoration: const InputDecoration(
-                          labelText: 'Algoritma',
+                        isExpanded: true,
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('Algoritma', 'Algorithm'),
                           isDense: true,
                         ),
                         items: TotpAlgorithm.values
                             .map(
                               (a) => DropdownMenuItem(
                                 value: a,
-                                child: Text(a.uriName),
+                                child: Text(
+                                  a.uriName,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
                             )
                             .toList(),
@@ -1152,6 +1162,7 @@ class _AddSingleTotpSheetState extends State<_AddSingleTotpSheet> {
                       child: DropdownButtonFormField<int>(
                         key: ValueKey(_digits),
                         initialValue: _digits,
+                        isExpanded: true,
                         decoration: InputDecoration(
                           labelText: l10n.tr('Hane', 'Digits'),
                           isDense: true,
@@ -1170,13 +1181,20 @@ class _AddSingleTotpSheetState extends State<_AddSingleTotpSheet> {
                       child: DropdownButtonFormField<int>(
                         key: ValueKey(_period),
                         initialValue: _period,
+                        isExpanded: true,
                         decoration: InputDecoration(
                           labelText: l10n.tr('Süre', 'Period'),
                           isDense: true,
                         ),
-                        items: const [
-                          DropdownMenuItem(value: 30, child: Text('30 sn')),
-                          DropdownMenuItem(value: 60, child: Text('60 sn')),
+                        items: [
+                          DropdownMenuItem(
+                            value: 30,
+                            child: Text(l10n.tr('30 sn', '30s')),
+                          ),
+                          DropdownMenuItem(
+                            value: 60,
+                            child: Text(l10n.tr('60 sn', '60s')),
+                          ),
                         ],
                         onChanged: (v) {
                           if (v != null) setState(() => _period = v);

@@ -24,11 +24,17 @@ class MainActivity : FlutterFragmentActivity() {
         private const val CHANNEL = "com.multipad.multipad/native"
         const val EXTRA_MULTIPAD_ACTION = "multipad_action"
         const val ACTION_QUICK_SEARCH = "quick_search"
+        const val EXTRA_FILTER_PACKAGE = "EXTRA_FILTER_PACKAGE"
+        const val EXTRA_FILTER_DOMAIN = "EXTRA_FILTER_DOMAIN"
+        const val EXTRA_QUICK_FILL_PENDING = "EXTRA_QUICK_FILL_PENDING"
+        const val EXTRA_HAS_PASSWORD_FIELD = "EXTRA_HAS_PASSWORD_FIELD"
+        const val EXTRA_HAS_OTP_FIELD = "EXTRA_HAS_OTP_FIELD"
     }
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var methodChannel: MethodChannel? = null
     private var pendingAction: String? = null
+    private var pendingQuickSearchContext: Map<String, Any?>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
@@ -44,17 +50,17 @@ class MainActivity : FlutterFragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
-            intent.removeExtra(EXTRA_MULTIPAD_ACTION)
+            clearQuickSearchExtras(intent)
             return
         }
         val action = intent.getStringExtra(EXTRA_MULTIPAD_ACTION)
         if (action == ACTION_QUICK_SEARCH) {
-            intent.removeExtra(EXTRA_MULTIPAD_ACTION)
+            val contextMap = extractAndClearQuickSearchContext(intent)
             val channel = methodChannel
             if (channel != null) {
                 channel.invokeMethod(
                     "onQuickSearchRequested",
-                    null,
+                    contextMap,
                     object : MethodChannel.Result {
                         override fun success(result: Any?) {}
                         override fun error(
@@ -64,11 +70,13 @@ class MainActivity : FlutterFragmentActivity() {
                         ) {}
                         override fun notImplemented() {
                             pendingAction = action
+                            pendingQuickSearchContext = contextMap
                         }
                     },
                 )
             } else {
                 pendingAction = action
+                pendingQuickSearchContext = contextMap
             }
         }
     }
@@ -76,14 +84,35 @@ class MainActivity : FlutterFragmentActivity() {
     private fun captureLaunchAction(launchIntent: Intent?) {
         if (launchIntent == null) return
         if ((launchIntent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
-            launchIntent.removeExtra(EXTRA_MULTIPAD_ACTION)
+            clearQuickSearchExtras(launchIntent)
             return
         }
         val action = launchIntent.getStringExtra(EXTRA_MULTIPAD_ACTION)
         if (action == ACTION_QUICK_SEARCH) {
             pendingAction = action
-            launchIntent.removeExtra(EXTRA_MULTIPAD_ACTION)
+            pendingQuickSearchContext = extractAndClearQuickSearchContext(launchIntent)
         }
+    }
+
+    private fun extractAndClearQuickSearchContext(targetIntent: Intent): Map<String, Any?> {
+        val context = QuickSearchLaunchContext(
+            packageName = targetIntent.getStringExtra(EXTRA_FILTER_PACKAGE),
+            domain = targetIntent.getStringExtra(EXTRA_FILTER_DOMAIN),
+            quickFillPending = targetIntent.getBooleanExtra(EXTRA_QUICK_FILL_PENDING, false),
+            hasPasswordField = targetIntent.getBooleanExtra(EXTRA_HAS_PASSWORD_FIELD, false),
+            hasOtpField = targetIntent.getBooleanExtra(EXTRA_HAS_OTP_FIELD, false),
+        )
+        clearQuickSearchExtras(targetIntent)
+        return context.toMap()
+    }
+
+    private fun clearQuickSearchExtras(targetIntent: Intent) {
+        targetIntent.removeExtra(EXTRA_MULTIPAD_ACTION)
+        targetIntent.removeExtra(EXTRA_FILTER_PACKAGE)
+        targetIntent.removeExtra(EXTRA_FILTER_DOMAIN)
+        targetIntent.removeExtra(EXTRA_QUICK_FILL_PENDING)
+        targetIntent.removeExtra(EXTRA_HAS_PASSWORD_FIELD)
+        targetIntent.removeExtra(EXTRA_HAS_OTP_FIELD)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -98,6 +127,33 @@ class MainActivity : FlutterFragmentActivity() {
                         val action = pendingAction
                         pendingAction = null
                         result.success(action)
+                    }
+
+                    "consumePendingQuickSearchContext" -> {
+                        val context = pendingQuickSearchContext
+                        pendingQuickSearchContext = null
+                        result.success(context)
+                    }
+
+                    "setVaultLockState" -> {
+                        val isUnlocked = call.argument<Boolean>("isUnlocked") ?: false
+                        AutofillCryptoStore.setVaultUnlocked(isUnlocked)
+                        result.success(true)
+                    }
+
+                    "returnToPreviousApp" -> {
+                        val rawPayload = call.argument<Any?>("quickFillPayload") ?: call.arguments
+                        val payloadMap = (rawPayload as? Map<*, *>)?.entries
+                            ?.mapNotNull { (k, v) -> (k as? String)?.let { it to v } }
+                            ?.toMap()
+                        val payload = PendingQuickFillPayload.fromMap(payloadMap)
+                        if (payload != null) {
+                            MultiPadAccessibilityService.queuePendingQuickFill(payload)
+                        }
+                        runOnUiThread {
+                            moveTaskToBack(true)
+                        }
+                        result.success(true)
                     }
 
                     "setFlagSecure" -> {
@@ -119,6 +175,10 @@ class MainActivity : FlutterFragmentActivity() {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             clip.description.extras = PersistableBundle().apply {
                                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                            }
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            clip.description.extras = PersistableBundle().apply {
+                                putBoolean("android.content.extra.IS_SENSITIVE", true)
                             }
                         }
                         clipboard.setPrimaryClip(clip)
@@ -152,6 +212,7 @@ class MainActivity : FlutterFragmentActivity() {
                     "updateAutofillIndex" -> {
                         val entries = call.argument<List<Map<String, Any?>>>("entries") ?: emptyList()
                         AutofillCryptoStore.saveEntries(applicationContext, entries)
+                        AutofillCryptoStore.setVaultUnlocked(true)
                         result.success(true)
                     }
 
@@ -221,6 +282,41 @@ class MainActivity : FlutterFragmentActivity() {
                             result.success(true)
                         } catch (e: Exception) {
                             result.error("OPEN_ACCESSIBILITY_ERROR", e.localizedMessage ?: e.toString(), null)
+                        }
+                    }
+
+                    "openUnknownAppSourcesSettings" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            try {
+                                val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                                    data = Uri.parse("package:$packageName")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                startActivity(permIntent)
+                                result.success(true)
+                            } catch (_: Exception) {
+                                try {
+                                    startActivity(
+                                        Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        },
+                                    )
+                                    result.success(true)
+                                } catch (_: Exception) {
+                                    result.success(false)
+                                }
+                            }
+                        } else {
+                            try {
+                                startActivity(
+                                    Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    },
+                                )
+                                result.success(true)
+                            } catch (_: Exception) {
+                                result.success(false)
+                            }
                         }
                     }
 

@@ -79,7 +79,7 @@ void main() {
     );
 
     final envelope = jsonDecode(exported) as Map<String, dynamic>;
-    expect(envelope['version'], 3);
+    expect(envelope['version'], 4);
     expect(CryptoService.isArgon2idSalt(envelope['salt'] as String), isTrue);
 
     final restored = await backupService.importEncryptedBackup(

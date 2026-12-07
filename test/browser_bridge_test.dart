@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:multipad/constants.dart';
 import 'package:multipad/models/vault_item.dart';
 import 'package:multipad/services/browser_bridge_service.dart';
 
@@ -52,7 +53,7 @@ void main() {
       expect(res1.statusCode, 200);
       final json1 = jsonDecode(res1.body) as Map<String, dynamic>;
       expect(json1['status'], 'unlocked');
-      expect(json1['version'], '1.4.0');
+      expect(json1['version'], AppConstants.appVersion);
 
       // Locked
       unlocked = false;

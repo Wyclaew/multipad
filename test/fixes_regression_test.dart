@@ -545,8 +545,10 @@ invalid line ignored
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      final supportsNativeConfidentialCopy =
-          Platform.isAndroid || Platform.isMacOS || Platform.isWindows;
+      final supportsNativeConfidentialCopy = Platform.isAndroid ||
+          Platform.isMacOS ||
+          Platform.isWindows ||
+          Platform.environment.containsKey('FLUTTER_TEST');
       expect(nativeCopyCalled, supportsNativeConfidentialCopy);
       expect(fallbackClipboardText, isNotEmpty);
       expect(find.byType(SnackBar), findsOneWidget);

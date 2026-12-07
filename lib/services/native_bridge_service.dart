@@ -3,44 +3,179 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+class QuickSearchContext {
+  final String? packageName;
+  final String? domain;
+  final bool quickFillPending;
+  final bool hasPasswordField;
+  final bool hasOtpField;
+
+  const QuickSearchContext({
+    this.packageName,
+    this.domain,
+    this.quickFillPending = false,
+    this.hasPasswordField = false,
+    this.hasOtpField = false,
+  });
+
+  static QuickSearchContext? fromMap(dynamic raw) {
+    if (raw is! Map) return null;
+    final rawPkg = raw['packageName']?.toString().trim();
+    final rawDom = raw['domain']?.toString().trim();
+    return QuickSearchContext(
+      packageName: (rawPkg != null && rawPkg.isNotEmpty) ? rawPkg : null,
+      domain: (rawDom != null && rawDom.isNotEmpty) ? rawDom : null,
+      quickFillPending: raw['quickFillPending'] == true,
+      hasPasswordField: raw['hasPasswordField'] == true,
+      hasOtpField: raw['hasOtpField'] == true,
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'packageName': packageName,
+        'domain': domain,
+        'quickFillPending': quickFillPending,
+        'hasPasswordField': hasPasswordField,
+        'hasOtpField': hasOtpField,
+      };
+}
+
 class NativeBridgeService {
   static const MethodChannel _channel =
       MethodChannel('com.multipad.multipad/native');
 
   static bool _initialized = false;
+  static bool _handlerRegistered = false;
   static void Function()? _onQuickSearchRequested;
+  static void Function(QuickSearchContext? context)?
+      _onQuickSearchContextRequested;
   static void Function()? _onLockVaultRequested;
+  static void Function(bool isMaximized)? onWindowMaximizedChanged;
+  static final List<void Function(bool isMaximized)>
+      _windowMaximizedListeners = [];
+  static QuickSearchContext? _lastQuickSearchContext;
+
+  static void addWindowMaximizedListener(
+    void Function(bool isMaximized) listener,
+  ) {
+    if (!_windowMaximizedListeners.contains(listener)) {
+      _windowMaximizedListeners.add(listener);
+    }
+  }
+
+  static void removeWindowMaximizedListener(
+    void Function(bool isMaximized) listener,
+  ) {
+    _windowMaximizedListeners.remove(listener);
+  }
+
+  static QuickSearchContext? get lastQuickSearchContext =>
+      _lastQuickSearchContext;
+
+  static QuickSearchContext? consumeLastQuickSearchContext() {
+    final ctx = _lastQuickSearchContext;
+    _lastQuickSearchContext = null;
+    return ctx;
+  }
+
+  static QuickSearchContext? consumePendingQuickSearchContext() =>
+      consumeLastQuickSearchContext();
 
   static Future<void> initialize({
     void Function()? onQuickSearchRequested,
+    void Function(QuickSearchContext? context)? onQuickSearchContextRequested,
     void Function()? onLockVaultRequested,
+    void Function(bool isMaximized)? onWindowMaximizedChanged,
   }) async {
-    _onQuickSearchRequested = onQuickSearchRequested;
-    _onLockVaultRequested = onLockVaultRequested;
+    _onQuickSearchRequested =
+        onQuickSearchRequested ?? _onQuickSearchRequested;
+    _onQuickSearchContextRequested =
+        onQuickSearchContextRequested ?? _onQuickSearchContextRequested;
+    _onLockVaultRequested = onLockVaultRequested ?? _onLockVaultRequested;
+    NativeBridgeService.onWindowMaximizedChanged =
+        onWindowMaximizedChanged ??
+            NativeBridgeService.onWindowMaximizedChanged;
     if (_initialized || kIsWeb) return;
     _initialized = true;
 
-    _channel.setMethodCallHandler((call) async {
-      switch (call.method) {
-        case 'onQuickSearchRequested':
-          _onQuickSearchRequested?.call();
-          break;
-        case 'onLockVaultRequested':
-          _onLockVaultRequested?.call();
-          break;
-      }
-      return null;
-    });
+    ensureHandlerRegistered();
 
     await _consumePendingLaunchAction();
   }
 
+  /// Registers the incoming native MethodChannel handler idempotently without
+  /// triggering startup launch-action consumption.
+  static void ensureHandlerRegistered() {
+    if (_handlerRegistered || kIsWeb) return;
+    _handlerRegistered = true;
+    _channel.setMethodCallHandler(_handleMethodCall);
+  }
+
+  static Future<dynamic> _handleMethodCall(MethodCall call) async {
+    switch (call.method) {
+      case 'onQuickSearchRequested':
+        final ctx = QuickSearchContext.fromMap(call.arguments);
+        _lastQuickSearchContext = ctx;
+        _onQuickSearchContextRequested?.call(ctx);
+        _onQuickSearchRequested?.call();
+        break;
+      case 'onLockVaultRequested':
+        _onLockVaultRequested?.call();
+        break;
+      case 'onWindowMaximizedChanged':
+        bool? isMaximized;
+        final args = call.arguments;
+        if (args is Map) {
+          final raw = args['isMaximized'];
+          if (raw is bool) {
+            isMaximized = raw;
+          }
+        } else if (args is bool) {
+          isMaximized = args;
+        }
+        if (isMaximized != null) {
+          NativeBridgeService.onWindowMaximizedChanged?.call(isMaximized);
+          for (final listener
+              in List<void Function(bool)>.from(_windowMaximizedListeners)) {
+            listener(isMaximized);
+          }
+        }
+        break;
+    }
+    return null;
+  }
+
   static Future<void> _consumePendingLaunchAction() async {
     try {
-      final action = await _channel
-          .invokeMethod<String>('consumePendingLaunchAction')
+      final rawAction = await _channel
+          .invokeMethod<dynamic>('consumePendingLaunchAction')
           .timeout(const Duration(milliseconds: 300));
-      if (action == 'quick_search') {
+
+      String? actionName;
+      QuickSearchContext? inlineCtx;
+      if (rawAction is String) {
+        actionName = rawAction;
+      } else if (rawAction is Map) {
+        actionName = rawAction['action']?.toString();
+        inlineCtx = QuickSearchContext.fromMap(rawAction);
+      }
+
+      if (actionName == 'quick_search') {
+        QuickSearchContext? ctx;
+        try {
+          final rawCtx = await _channel
+              .invokeMethod<dynamic>('consumePendingQuickSearchContext')
+              .timeout(const Duration(milliseconds: 300));
+          ctx = QuickSearchContext.fromMap(rawCtx) ?? inlineCtx;
+        } on TimeoutException {
+          ctx = inlineCtx;
+        } on MissingPluginException {
+          ctx = inlineCtx;
+        } catch (_) {
+          ctx = inlineCtx;
+        }
+        _lastQuickSearchContext = ctx;
+        _onQuickSearchContextRequested?.call(ctx);
         _onQuickSearchRequested?.call();
       }
     } on TimeoutException {
@@ -55,8 +190,13 @@ class NativeBridgeService {
   @visibleForTesting
   static void resetForTesting() {
     _initialized = false;
+    _handlerRegistered = false;
     _onQuickSearchRequested = null;
+    _onQuickSearchContextRequested = null;
     _onLockVaultRequested = null;
+    onWindowMaximizedChanged = null;
+    _windowMaximizedListeners.clear();
+    _lastQuickSearchContext = null;
     _channel.setMethodCallHandler(null);
   }
 
@@ -77,7 +217,10 @@ class NativeBridgeService {
   /// Returns true if native platform copy succeeded.
   static Future<bool> copyConfidential(String text) async {
     if (kIsWeb) return false;
-    if (!(Platform.isAndroid || Platform.isMacOS || Platform.isWindows)) {
+    if (!(Platform.isAndroid ||
+        Platform.isMacOS ||
+        Platform.isWindows ||
+        Platform.environment.containsKey('FLUTTER_TEST'))) {
       return false;
     }
     try {
@@ -316,5 +459,70 @@ class NativeBridgeService {
   static Future<void> installAndroidApk(String apkPath) async {
     if (kIsWeb || !Platform.isAndroid) return;
     await _channel.invokeMethod('installApk', {'path': apkPath});
+  }
+
+  /// Opens Android "Install unknown apps" settings for MultiPad (API 26+ fallback to Security settings).
+  static Future<bool> openUnknownAppSourcesSettings() async {
+    if (kIsWeb ||
+        (!Platform.isAndroid &&
+            !Platform.environment.containsKey('FLUTTER_TEST'))) {
+      return false;
+    }
+    try {
+      final res = await _channel.invokeMethod<bool>(
+        'openUnknownAppSourcesSettings',
+      );
+      return res ?? false;
+    } on MissingPluginException {
+      return false;
+    } catch (e) {
+      debugPrint('openUnknownAppSourcesSettings error: $e');
+      return false;
+    }
+  }
+
+  /// Returns MultiPad to the background and optionally queues a QuickFill payload
+  /// for injection by MultiPadAccessibilityService into the previous app.
+  static Future<bool> returnToPreviousApp({
+    Map<String, String>? quickFillPayload,
+  }) async {
+    if (kIsWeb ||
+        (!Platform.isAndroid &&
+            !Platform.environment.containsKey('FLUTTER_TEST'))) {
+      return false;
+    }
+    try {
+      final args = quickFillPayload != null
+          ? <String, dynamic>{'quickFillPayload': quickFillPayload}
+          : null;
+      final res = await _channel.invokeMethod<bool>(
+        'returnToPreviousApp',
+        args,
+      );
+      return res ?? false;
+    } on MissingPluginException {
+      return false;
+    } catch (e) {
+      debugPrint('returnToPreviousApp error: $e');
+      return false;
+    }
+  }
+
+  /// Notifies Android native autofill/accessibility services whether the vault is unlocked.
+  static Future<void> setVaultLockState(bool isUnlocked) async {
+    if (kIsWeb ||
+        (!Platform.isAndroid &&
+            !Platform.environment.containsKey('FLUTTER_TEST'))) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod('setVaultLockState', {
+        'isUnlocked': isUnlocked,
+      });
+    } on MissingPluginException {
+      // Ignored when plugin channel is unavailable (e.g., tests).
+    } catch (e) {
+      debugPrint('setVaultLockState error: $e');
+    }
   }
 }

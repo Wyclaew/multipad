@@ -7,7 +7,7 @@
 
 #define MyAppName "MultiPad"
 #ifndef AppVersion
-  #define AppVersion "1.4.1"
+  #define AppVersion "1.5.0"
 #endif
 #define MyAppPublisher "Wyclaew"
 #define MyAppURL "https://github.com/Wyclaew/multipad"
@@ -88,7 +88,7 @@ Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppE
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletekey
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
 
 [UninstallDelete]
 Type: files; Name: "{app}\*.log"
@@ -104,7 +104,7 @@ begin
   // Forcefully and silently kill running multipad.exe process tree if active
   ShellExec('open', 'taskkill.exe', '/F /IM multipad.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
   // Brief pause for Windows file system locks to release
-  Sleep(300);
+  Sleep(500);
 end;
 
 // Helper function to terminate running multipad.exe before uninstallation

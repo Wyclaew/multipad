@@ -15,6 +15,7 @@ class PairingPayload {
   final String masterSalt;
   final String? masterKeyBase64;
   final List<Map<String, dynamic>> offlineItems;
+  final List<Map<String, dynamic>> offlineAttachments;
 
   PairingPayload({
     required this.supabaseUrl,
@@ -23,6 +24,7 @@ class PairingPayload {
     required this.masterSalt,
     this.masterKeyBase64,
     this.offlineItems = const [],
+    this.offlineAttachments = const [],
   });
 
   String toJsonString() => jsonEncode({
@@ -32,11 +34,13 @@ class PairingPayload {
         'masterSalt': masterSalt,
         'masterKeyBase64': masterKeyBase64,
         'offlineItems': offlineItems,
+        'offlineAttachments': offlineAttachments,
       });
 
   factory PairingPayload.fromJsonString(String jsonStr) {
     final map = Map<String, dynamic>.from(jsonDecode(jsonStr) as Map);
     final rawItems = map['offlineItems'] as List<dynamic>? ?? [];
+    final rawAttachments = map['offlineAttachments'] as List<dynamic>? ?? [];
     return PairingPayload(
       supabaseUrl: map['supabaseUrl'] as String? ?? '',
       supabaseAnonKey: map['supabaseAnonKey'] as String? ?? '',
@@ -44,6 +48,8 @@ class PairingPayload {
       masterSalt: map['masterSalt'] as String? ?? '',
       masterKeyBase64: map['masterKeyBase64'] as String?,
       offlineItems: rawItems.map((e) => Map<String, dynamic>.from(e as Map)).toList(),
+      offlineAttachments:
+          rawAttachments.map((e) => Map<String, dynamic>.from(e as Map)).toList(),
     );
   }
 }

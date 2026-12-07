@@ -58,6 +58,7 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
   }
 
   Future<void> _pickAndEncryptAttachment() async {
+    final l10n = context.l10n;
     final auth = context.read<AuthProvider>();
     final vault = context.read<VaultProvider>();
 
@@ -78,8 +79,13 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
       if (bytes.length > 10 * 1024 * 1024) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Maksimum 10 MB dosya eki desteklenmektedir.'),
+          SnackBar(
+            content: Text(
+              l10n.tr(
+                'Maksimum 10 MB dosya eki desteklenmektedir.',
+                'Maximum attachment size is 10 MB.',
+              ),
+            ),
           ),
         );
         return;
@@ -96,13 +102,22 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('${meta.fileName} AES-256-GCM ile şifrelenip eklendi.'),
+          content: Text(
+            l10n.tr(
+              '${meta.fileName} AES-256-GCM ile şifrelenip eklendi.',
+              '${meta.fileName} encrypted with AES-256-GCM and attached.',
+            ),
+          ),
         ),
       );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Dosya eki eklenemedi: $e')),
+        SnackBar(
+          content: Text(
+            l10n.tr('Dosya eki eklenemedi: $e', 'Could not attach file: $e'),
+          ),
+        ),
       );
     } finally {
       if (mounted) setState(() => _isBusy = false);
@@ -110,13 +125,19 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
   }
 
   Future<void> _previewOrExport(VaultAttachmentMeta meta) async {
+    final l10n = context.l10n;
     final vault = context.read<VaultProvider>();
     final bytes = await vault.loadDecryptedAttachment(meta.id);
     if (!mounted) return;
     if (bytes == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Dosya bu cihazın yerel şifreli önbelleğinde bulunamadı.'),
+        SnackBar(
+          content: Text(
+            l10n.tr(
+              'Dosya bu cihazın yerel şifreli önbelleğinde bulunamadı.',
+              'Attachment could not be found in local or cloud cache.',
+            ),
+          ),
         ),
       );
       return;
@@ -158,7 +179,7 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 16),
                     child: Text(
-                      'Boyut: ${_formatSize(meta.sizeBytes)}\nSHA-256: ${meta.sha256}',
+                      '${l10n.tr("Boyut", "Size")}: ${_formatSize(meta.sizeBytes)}\nSHA-256: ${meta.sha256}',
                       style: const TextStyle(fontSize: 12),
                     ),
                   ),
@@ -172,7 +193,10 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
               final auth = context.read<AuthProvider>();
               final savedPath = await auth.runWithoutAutoLock(
                 () => FilePicker.saveFile(
-                  dialogTitle: 'Şifresi Çözülen Dosyayı Kaydet',
+                  dialogTitle: l10n.tr(
+                    'Şifresi Çözülen Dosyayı Kaydet',
+                    'Save Decrypted File',
+                  ),
                   fileName: meta.fileName,
                   bytes: bytes,
                 ),
@@ -191,16 +215,20 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
                 }
                 if (mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Dosya dışa aktarıldı.')),
+                    SnackBar(
+                      content: Text(
+                        l10n.tr('Dosya dışa aktarıldı.', 'File exported.'),
+                      ),
+                    ),
                   );
                 }
               }
             },
-            child: const Text('Dışa Aktar'),
+            child: Text(l10n.exportFile),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Kapat'),
+            child: Text(l10n.close),
           ),
         ],
       ),
@@ -223,8 +251,11 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 4,
           children: [
             Text(
               l10n.tr(
@@ -242,7 +273,7 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.attach_file, size: 18),
-              label: Text(l10n.tr('Dosya / Belge Ekle', 'Attach File')),
+              label: Text(l10n.attachFile),
             ),
           ],
         ),

@@ -7,7 +7,9 @@ import '../models/vault_item.dart';
 import '../providers/auth_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/vault_provider.dart';
+import '../services/browser_bridge_service.dart';
 import '../services/clipboard_service.dart';
+import '../services/native_bridge_service.dart';
 import '../services/totp_service.dart';
 
 class _QuickSearchAction {
@@ -27,7 +29,118 @@ class _QuickSearchAction {
 }
 
 class QuickSearchDialog extends StatefulWidget {
-  const QuickSearchDialog({super.key});
+  final QuickSearchContext? quickSearchContext;
+  final bool autoFillSingleMatch;
+
+  const QuickSearchDialog({
+    super.key,
+    this.quickSearchContext,
+    this.autoFillSingleMatch = false,
+  });
+
+  static const Set<String> _packageNoiseTokens = {
+    'com',
+    'org',
+    'net',
+    'io',
+    'co',
+    'app',
+    'android',
+    'mobile',
+    'client',
+    'ui',
+    'lite',
+    'free',
+    'pro',
+    'tr',
+    'de',
+    'uk',
+    'us',
+    'gov',
+    'edu',
+    'www',
+    'google',
+    'inc',
+    'ltd',
+  };
+
+  /// Computes a match priority score for [item] against [ctx].
+  /// Lower score = stronger match (`<= 3` means a strong context match; `>= 99` means no match).
+  static int contextMatchScore(VaultItem item, QuickSearchContext ctx) {
+    if (item.isDeleted || item.isTrash) return 999;
+
+    int best = 999;
+    final dom = ctx.domain?.trim() ?? '';
+    if (dom.isNotEmpty) {
+      if (item.website.trim().isNotEmpty &&
+          BrowserBridgeService.isDomainMatch(dom, item.website)) {
+        final p = BrowserBridgeService.matchPriority(dom, item.website);
+        if (p < best) best = p;
+      }
+      for (final field in item.customFields) {
+        if (field.isHidden || field.value.trim().isEmpty) continue;
+        if (BrowserBridgeService.isDomainMatch(dom, field.value)) {
+          final p = BrowserBridgeService.matchPriority(dom, field.value);
+          if (p < best) best = p;
+        }
+      }
+    }
+
+    final pkg = ctx.packageName?.toLowerCase().trim() ?? '';
+    if (pkg.isNotEmpty) {
+      final webLower = item.website.toLowerCase();
+      if (webLower.contains(pkg)) {
+        if (0 < best) best = 0;
+      }
+      for (final field in item.customFields) {
+        final valLower = field.value.toLowerCase().trim();
+        if (valLower == pkg ||
+            (!field.isHidden && valLower.contains(pkg))) {
+          if (0 < best) best = 0;
+        }
+      }
+
+      final tokens = pkg
+          .split(RegExp(r'[^a-z0-9]+'))
+          .where((t) => t.length >= 3 && !_packageNoiseTokens.contains(t))
+          .toList();
+      if (tokens.isNotEmpty) {
+        final siteHost = BrowserBridgeService.extractDomain(item.website);
+        final titleLower = item.title.toLowerCase();
+        for (final token in tokens) {
+          if (siteHost.contains(token)) {
+            if (1 < best) best = 1;
+          } else if (titleLower.contains(token)) {
+            if (2 < best) best = 2;
+          }
+        }
+      }
+    }
+
+    return best;
+  }
+
+  static List<VaultItem> findStrongContextMatches(
+    List<VaultItem> items,
+    QuickSearchContext ctx,
+  ) {
+    final scored = <(VaultItem item, int score)>[];
+    for (final item in items) {
+      if (item.isDeleted || item.isTrash) continue;
+      if (item.type != VaultItemType.credential &&
+          item.username.isEmpty &&
+          item.password.isEmpty &&
+          item.totpSecret.isEmpty) {
+        continue;
+      }
+      final score = contextMatchScore(item, ctx);
+      if (score <= 3) {
+        scored.add((item, score));
+      }
+    }
+    scored.sort((a, b) => a.$2.compareTo(b.$2));
+    return scored.map((e) => e.$1).toList();
+  }
 
   @override
   State<QuickSearchDialog> createState() => _QuickSearchDialogState();
@@ -36,8 +149,21 @@ class QuickSearchDialog extends StatefulWidget {
 class _QuickSearchDialogState extends State<QuickSearchDialog> {
   final TextEditingController _queryController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final TextEditingController _emailController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
+  final TextEditingController _pinController = TextEditingController();
+  final TextEditingController _mfaController = TextEditingController();
   late final FocusNode _focusNode;
   Timer? _totpTimer;
+
+  QuickSearchContext? _quickContext;
+  bool _showAllItems = false;
+  bool _unlockedInDialog = false;
+  bool _autoFillDispatched = false;
+  bool _isUnlocking = false;
+  bool _usePinMode = true;
+  bool _obscurePassword = true;
+  String? _unlockError;
 
   int _selectedIndex = 0;
   int _selectedActionIndex = 0;
@@ -45,9 +171,23 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
   @override
   void initState() {
     super.initState();
+    _quickContext = widget.quickSearchContext ??
+        NativeBridgeService.consumeLastQuickSearchContext();
     _focusNode = FocusNode(onKeyEvent: _handleKeyEvent);
     _totpTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final auth = context.read<AuthProvider>();
+      if (auth.currentUserEmail != null && auth.currentUserEmail!.isNotEmpty) {
+        _emailController.text = auth.currentUserEmail!;
+      }
+      if (_usePinMode != auth.isQuickPinEnabled) {
+        setState(() {
+          _usePinMode = auth.isQuickPinEnabled;
+        });
+      }
     });
   }
 
@@ -56,21 +196,35 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
     _totpTimer?.cancel();
     _queryController.dispose();
     _scrollController.dispose();
+    _emailController.dispose();
+    _passwordController.dispose();
+    _pinController.dispose();
+    _mfaController.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  bool get _hasContextFilterTarget {
+    final ctx = _quickContext;
+    if (ctx == null) return false;
+    return (ctx.domain?.isNotEmpty ?? false) ||
+        (ctx.packageName?.isNotEmpty ?? false);
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
 
+    if (event.logicalKey == LogicalKeyboardKey.escape) {
+      Navigator.of(context).maybePop();
+      return KeyEventResult.handled;
+    }
+
+    final auth = context.read<AuthProvider>();
+    if (!auth.isUnlocked) return KeyEventResult.ignored;
+
     final vault = context.read<VaultProvider>();
     final q = _queryController.text.trim().toLowerCase();
     final matches = _filterMatches(vault.items, q);
-
-    if (event.logicalKey == LogicalKeyboardKey.escape) {
-      Navigator.of(context).pop();
-      return KeyEventResult.handled;
-    }
 
     if (matches.isEmpty) return KeyEventResult.ignored;
 
@@ -119,6 +273,11 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
         event.logicalKey == LogicalKeyboardKey.numpadEnter) {
       if (_selectedIndex >= 0 && _selectedIndex < matches.length) {
         final item = matches[_selectedIndex];
+        if ((_quickContext?.quickFillPending ?? false) &&
+            Navigator.canPop(context)) {
+          _performQuickFillAndReturn(item);
+          return KeyEventResult.handled;
+        }
         final totp = item.totpSecret.trim().isNotEmpty
             ? (TotpService.generateCode(item.totpSecret) ?? '')
             : '';
@@ -127,7 +286,7 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
           final action =
               actions[_selectedActionIndex.clamp(0, actions.length - 1)];
           _copy(action.value, action.label);
-          Navigator.of(context).pop();
+          Navigator.of(context).maybePop();
         }
       }
       return KeyEventResult.handled;
@@ -148,15 +307,192 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
   }
 
   List<VaultItem> _filterMatches(List<VaultItem> items, String q) {
-    return items.where((i) {
-      if (q.isEmpty) return true;
-      return i.title.toLowerCase().contains(q) ||
-          i.username.toLowerCase().contains(q) ||
-          i.website.toLowerCase().contains(q) ||
-          i.wifiSsid.toLowerCase().contains(q) ||
-          i.productName.toLowerCase().contains(q) ||
-          i.fullName.toLowerCase().contains(q);
-    }).take(12).toList();
+    final active = items.where((i) => !i.isDeleted && !i.isTrash).toList();
+    final ctx = _quickContext;
+
+    if (q.isNotEmpty) {
+      final queried = active.where((i) {
+        final inCustom = i.customFields.any(
+          (f) =>
+              f.label.toLowerCase().contains(q) ||
+              (!f.isHidden && f.value.toLowerCase().contains(q)),
+        );
+        return i.title.toLowerCase().contains(q) ||
+            i.username.toLowerCase().contains(q) ||
+            i.website.toLowerCase().contains(q) ||
+            i.wifiSsid.toLowerCase().contains(q) ||
+            i.productName.toLowerCase().contains(q) ||
+            i.fullName.toLowerCase().contains(q) ||
+            inCustom;
+      }).toList();
+      if (ctx != null && _hasContextFilterTarget) {
+        queried.sort((a, b) => QuickSearchDialog.contextMatchScore(a, ctx)
+            .compareTo(QuickSearchDialog.contextMatchScore(b, ctx)));
+      }
+      return queried.take(12).toList();
+    }
+
+    if (ctx != null && _hasContextFilterTarget && !_showAllItems) {
+      final strong = QuickSearchDialog.findStrongContextMatches(active, ctx);
+      if (strong.isNotEmpty) {
+        return strong.take(12).toList();
+      }
+    }
+
+    if (ctx != null && _hasContextFilterTarget) {
+      active.sort((a, b) => QuickSearchDialog.contextMatchScore(a, ctx)
+          .compareTo(QuickSearchDialog.contextMatchScore(b, ctx)));
+    }
+    return active.take(12).toList();
+  }
+
+  Future<void> _performQuickFillAndReturn(VaultItem item) async {
+    final otp = item.totpSecret.trim().isNotEmpty
+        ? (TotpService.generateCode(item.totpSecret) ?? '')
+        : '';
+    final payload = <String, String>{
+      if (item.username.isNotEmpty) 'username': item.username,
+      if (item.password.isNotEmpty) 'password': item.password,
+      if (item.totpSecret.trim().isNotEmpty)
+        'totpSecret': item.totpSecret.trim(),
+      if (otp.isNotEmpty) 'otpCode': otp,
+      if (_quickContext?.packageName != null &&
+          _quickContext!.packageName!.isNotEmpty)
+        'targetPackage': _quickContext!.packageName!,
+      if (_quickContext?.domain != null && _quickContext!.domain!.isNotEmpty)
+        'targetDomain': _quickContext!.domain!,
+    };
+    await NativeBridgeService.returnToPreviousApp(quickFillPayload: payload);
+    if (mounted && Navigator.canPop(context)) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _handleUnlockedTransition(AuthProvider auth) async {
+    if (!auth.isUnlocked) return;
+    _unlockedInDialog = true;
+    await NativeBridgeService.setVaultLockState(true);
+    if (!mounted) return;
+    final vault = context.read<VaultProvider>();
+    if (vault.items.isEmpty && !vault.isLoading && auth.masterKey != null) {
+      vault.syncAuthState(
+        isUnlocked: true,
+        masterKey: auth.masterKey,
+        isDuressMode: auth.isDuressMode,
+      );
+    }
+    _maybeAutoFillAfterUnlock(auth, vault);
+  }
+
+  void _maybeAutoFillAfterUnlock(AuthProvider auth, VaultProvider vault) {
+    if (_autoFillDispatched ||
+        !_unlockedInDialog ||
+        !widget.autoFillSingleMatch ||
+        !(_quickContext?.quickFillPending ?? false) ||
+        !auth.isUnlocked ||
+        vault.isLoading ||
+        !Navigator.canPop(context)) {
+      return;
+    }
+    final strong =
+        QuickSearchDialog.findStrongContextMatches(vault.items, _quickContext!);
+    if (strong.length == 1) {
+      _autoFillDispatched = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && Navigator.canPop(context)) {
+          _performQuickFillAndReturn(strong.first);
+        }
+      });
+    }
+  }
+
+  Future<void> _unlockWithBiometrics(AuthProvider auth) async {
+    setState(() {
+      _isUnlocking = true;
+      _unlockError = null;
+    });
+    final ok = await auth.unlockWithBiometrics();
+    if (!mounted) return;
+    setState(() {
+      _isUnlocking = false;
+      if (!ok) _unlockError = auth.errorMessage;
+    });
+    if (ok && auth.isUnlocked) {
+      await _handleUnlockedTransition(auth);
+    }
+  }
+
+  Future<void> _submitUnlock(AuthProvider auth, AppLocalizations l10n) async {
+    setState(() {
+      _isUnlocking = true;
+      _unlockError = null;
+    });
+
+    bool ok = false;
+    if (auth.status == VaultLockStatus.mfaRequired) {
+      final code = _mfaController.text.trim();
+      if (code.length != 6) {
+        setState(() {
+          _isUnlocking = false;
+          _unlockError = l10n.tr(
+            '6 haneli doğrulama kodunu girin.',
+            'Enter the 6-digit verification code.',
+          );
+        });
+        return;
+      }
+      ok = await auth.verifyLoginMfa(code);
+    } else if (auth.isQuickPinEnabled && _usePinMode) {
+      final pin = _pinController.text.trim();
+      if (pin.length < 4) {
+        setState(() {
+          _isUnlocking = false;
+          _unlockError = l10n.tr(
+            'Lütfen PIN kodunuzu girin.',
+            'Enter your PIN code.',
+          );
+        });
+        return;
+      }
+      ok = await auth.unlockWithQuickPin(pin);
+      if (!ok && !auth.isQuickPinEnabled) {
+        _usePinMode = false;
+      }
+    } else {
+      final email = _emailController.text.trim().isNotEmpty
+          ? _emailController.text.trim()
+          : (auth.currentUserEmail ?? '');
+      final pass = _passwordController.text;
+      if (email.isEmpty || pass.length < 8) {
+        setState(() {
+          _isUnlocking = false;
+          _unlockError = l10n.tr(
+            'Geçerli e-posta ve ana parola girin.',
+            'Enter a valid email and master password.',
+          );
+        });
+        return;
+      }
+      ok = await auth.login(email: email, masterPassword: pass);
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isUnlocking = false;
+      if (!ok) {
+        _unlockError = auth.errorMessage ??
+            l10n.tr('Doğrulama başarısız.', 'Authentication failed.');
+      }
+    });
+
+    if (ok) {
+      _pinController.clear();
+      _passwordController.clear();
+      _mfaController.clear();
+      if (auth.isUnlocked) {
+        await _handleUnlockedTransition(auth);
+      }
+    }
   }
 
   List<_QuickSearchAction> _getActionsForItem(
@@ -322,18 +658,279 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
           ),
           if (label != null) ...[
             const SizedBox(width: 4),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                color: isPrimary
-                    ? theme.colorScheme.onPrimary
-                    : theme.colorScheme.onSurfaceVariant,
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w600,
+                  color: isPrimary
+                      ? theme.colorScheme.onPrimary
+                      : theme.colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildLockedDialog(
+    BuildContext context,
+    AuthProvider auth,
+    ThemeData theme,
+    AppLocalizations l10n,
+  ) {
+    final targetLabel = (_quickContext?.domain?.isNotEmpty ?? false)
+        ? _quickContext!.domain!
+        : (_quickContext?.packageName ?? '');
+    final showPinEntry =
+        auth.status != VaultLockStatus.mfaRequired &&
+        auth.isQuickPinEnabled &&
+        _usePinMode;
+    final remLockout = auth.remainingLockout;
+    final isLockedOut = remLockout > Duration.zero;
+
+    return Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 24),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.lock_outline, color: theme.colorScheme.primary),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      l10n.tr('MultiPad Hızlı Arama', 'MultiPad Quick Search'),
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    tooltip: l10n.close,
+                    onPressed: () => Navigator.of(context).maybePop(),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                l10n.tr(
+                  'Kasa şu anda kilitli. Devam etmek için aşağıdan kilidi açın.',
+                  'Vault is currently locked. Sign in below to continue.',
+                ),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              if (targetLabel.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.primaryContainer.withValues(alpha: 0.4),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.bolt_rounded,
+                        size: 16,
+                        color: theme.colorScheme.primary,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          l10n.tr('Hedef: $targetLabel', 'Target: $targetLabel'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              if (auth.status == VaultLockStatus.mfaRequired) ...[
+                Text(
+                  l10n.mfaPrompt,
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _mfaController,
+                  keyboardType: TextInputType.number,
+                  maxLength: 6,
+                  textAlign: TextAlign.center,
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('2FA Kodu', '2FA Code'),
+                    counterText: '',
+                    prefixIcon: const Icon(Icons.pin_outlined),
+                  ),
+                  onSubmitted: (_) {
+                    if (!_isUnlocking && !isLockedOut) {
+                      _submitUnlock(auth, l10n);
+                    }
+                  },
+                ),
+              ] else ...[
+                if (auth.canUseBiometricsNow) ...[
+                  OutlinedButton.icon(
+                    onPressed: _isUnlocking
+                        ? null
+                        : () => _unlockWithBiometrics(auth),
+                    icon: const Icon(Icons.fingerprint),
+                    label: Text(
+                      l10n.tr(
+                        'Biyometrik ile Aç',
+                        'Unlock with Biometrics',
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (auth.isQuickPinEnabled) ...[
+                  SegmentedButton<bool>(
+                    segments: [
+                      ButtonSegment<bool>(
+                        value: true,
+                        icon: const Icon(Icons.pin_outlined, size: 16),
+                        label: Text(
+                          l10n.quickPin,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      ButtonSegment<bool>(
+                        value: false,
+                        icon: const Icon(Icons.password, size: 16),
+                        label: Text(
+                          l10n.tr('Ana Parola', 'Master Password'),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                    selected: {_usePinMode},
+                    onSelectionChanged: (s) {
+                      setState(() {
+                        _usePinMode = s.first;
+                        _unlockError = null;
+                      });
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (showPinEntry) ...[
+                  TextField(
+                    controller: _pinController,
+                    keyboardType: TextInputType.number,
+                    obscureText: true,
+                    maxLength: 12,
+                    textAlign: TextAlign.center,
+                    decoration: InputDecoration(
+                      labelText: l10n.unlockWithPin,
+                      counterText: '',
+                      prefixIcon: const Icon(Icons.dialpad),
+                    ),
+                    onSubmitted: (_) {
+                      if (!_isUnlocking && !isLockedOut) {
+                        _submitUnlock(auth, l10n);
+                      }
+                    },
+                  ),
+                ] else ...[
+                  if (auth.currentUserEmail == null ||
+                      auth.currentUserEmail!.isEmpty) ...[
+                    TextField(
+                      controller: _emailController,
+                      keyboardType: TextInputType.emailAddress,
+                      decoration: InputDecoration(
+                        labelText: l10n.tr('E-posta Adresi', 'Email Address'),
+                        prefixIcon: const Icon(Icons.email_outlined),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  TextField(
+                    controller: _passwordController,
+                    obscureText: _obscurePassword,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Ana Parola', 'Master Password'),
+                      prefixIcon: const Icon(Icons.lock_outline),
+                      suffixIcon: IconButton(
+                        icon: Icon(
+                          _obscurePassword
+                              ? Icons.visibility
+                              : Icons.visibility_off,
+                        ),
+                        onPressed: () => setState(
+                          () => _obscurePassword = !_obscurePassword,
+                        ),
+                      ),
+                    ),
+                    onSubmitted: (_) {
+                      if (!_isUnlocking && !isLockedOut) {
+                        _submitUnlock(auth, l10n);
+                      }
+                    },
+                  ),
+                ],
+              ],
+              if (_unlockError != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _unlockError!,
+                  style: TextStyle(
+                    color: theme.colorScheme.error,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  TextButton(
+                    onPressed: () => Navigator.of(context).maybePop(),
+                    child: Text(l10n.close),
+                  ),
+                  FilledButton.icon(
+                    onPressed: (_isUnlocking || isLockedOut)
+                        ? null
+                        : () => _submitUnlock(auth, l10n),
+                    icon: _isUnlocking
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.lock_open, size: 18),
+                    label: Text(
+                      auth.status == VaultLockStatus.mfaRequired
+                          ? l10n.tr('Doğrula ve Aç', 'Verify & Unlock')
+                          : l10n.tr('Kilidi Aç', 'Unlock'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -346,32 +943,29 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
     final vault = context.watch<VaultProvider>();
 
     if (!auth.isUnlocked) {
-      return AlertDialog(
-        title: Text(l10n.tr('MultiPad Hızlı Arama', 'MultiPad Quick Search')),
-        content: Text(
-          l10n.tr(
-            'Kasa şu anda kilitli. Hızlı erişim için lütfen MultiPad penceresinden kilidi açın.',
-            'Vault is currently locked. Unlock MultiPad to use quick search.',
-          ),
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(l10n.close),
-          ),
-        ],
-      );
+      return _buildLockedDialog(context, auth, theme, l10n);
     }
+
+    _maybeAutoFillAfterUnlock(auth, vault);
 
     final q = _queryController.text.trim().toLowerCase();
     final matches = _filterMatches(vault.items, q);
+    final strongContextCount = (_quickContext != null && _hasContextFilterTarget)
+        ? QuickSearchDialog.findStrongContextMatches(
+            vault.items,
+            _quickContext!,
+          ).length
+        : 0;
+    final targetDisplay = (_quickContext?.domain?.isNotEmpty ?? false)
+        ? _quickContext!.domain!
+        : (_quickContext?.packageName ?? '');
 
     if (_selectedIndex >= matches.length) {
       _selectedIndex = matches.isEmpty ? 0 : matches.length - 1;
     }
 
     return Dialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 32),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 24),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 580, maxHeight: 540),
         child: Padding(
@@ -395,11 +989,51 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
                   prefixIcon: const Icon(Icons.bolt),
                   suffixIcon: IconButton(
                     icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.pop(context),
+                    onPressed: () => Navigator.of(context).maybePop(),
                   ),
                 ),
               ),
-              const SizedBox(height: 12),
+              if (targetDisplay.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  alignment: WrapAlignment.spaceBetween,
+                  children: [
+                    Chip(
+                      visualDensity: VisualDensity.compact,
+                      avatar: Icon(
+                        Icons.bolt_rounded,
+                        size: 16,
+                        color: theme.colorScheme.primary,
+                      ),
+                      label: Text(
+                        targetDisplay,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (strongContextCount > 0 && q.isEmpty)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        onPressed: () => setState(() {
+                          _showAllItems = !_showAllItems;
+                          _selectedIndex = 0;
+                          _selectedActionIndex = 0;
+                        }),
+                        child: Text(
+                          _showAllItems
+                              ? l10n.tr('Eşleşenleri Göster', 'Matched Only')
+                              : l10n.tr('Tümünü Göster', 'Show All'),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 10),
               Expanded(
                 child: matches.isEmpty
                     ? Center(
@@ -419,122 +1053,179 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
                               : '';
                           final isCardSelected = idx == _selectedIndex;
                           final actions = _getActionsForItem(item, totp, l10n);
+                          final isQuickFillPending =
+                              _quickContext?.quickFillPending ?? false;
 
-                          return Container(
-                            decoration: BoxDecoration(
-                              color: isCardSelected
-                                  ? theme.colorScheme.primaryContainer.withValues(alpha: 0.35)
-                                  : Colors.transparent,
+                          final actionButtons = <Widget>[
+                            if (isQuickFillPending)
+                              IconButton(
+                                icon: Icon(
+                                  Icons.bolt_rounded,
+                                  size: 20,
+                                  color: theme.colorScheme.primary,
+                                ),
+                                tooltip: l10n.tr(
+                                  'Otomatik Doldur',
+                                  'Quick Fill',
+                                ),
+                                onPressed: () => _performQuickFillAndReturn(item),
+                              ),
+                            ...actions.asMap().entries.map((entry) {
+                              final aIdx = entry.key;
+                              final act = entry.value;
+                              final isActionFocused =
+                                  isCardSelected && aIdx == _selectedActionIndex;
+                              return Material(
+                                color: isActionFocused
+                                    ? theme.colorScheme.primaryContainer
+                                    : Colors.transparent,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                  side: isActionFocused
+                                      ? BorderSide(color: theme.colorScheme.primary)
+                                      : BorderSide.none,
+                                ),
+                                clipBehavior: Clip.antiAlias,
+                                child: IconButton(
+                                  icon: act.isTotp
+                                      ? Text(
+                                          TotpService.formatCode(act.value),
+                                          style: const TextStyle(
+                                            fontFamily: 'monospace',
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 11,
+                                          ),
+                                        )
+                                      : Icon(act.icon, size: 18),
+                                  tooltip: act.tooltip,
+                                  onPressed: () {
+                                    _copy(act.value, act.label);
+                                    Navigator.of(context).maybePop();
+                                  },
+                                ),
+                              );
+                            }),
+                          ];
+
+                          return Material(
+                            color: isCardSelected
+                                ? theme.colorScheme.primaryContainer.withValues(alpha: 0.35)
+                                : Colors.transparent,
+                            shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
+                              side: BorderSide(
                                 color: isCardSelected
                                     ? theme.colorScheme.primary.withValues(alpha: 0.6)
                                     : Colors.transparent,
                                 width: 1.5,
                               ),
                             ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                ListTile(
-                                  leading: Icon(
-                                    _iconFor(item.type),
-                                    color: isCardSelected ? theme.colorScheme.primary : null,
-                                  ),
-                                  title: Text(
-                                    item.title.isEmpty ? '(Başlıksız)' : item.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontWeight: isCardSelected ? FontWeight.bold : FontWeight.normal,
-                                    ),
-                                  ),
-                                  subtitle: Text(
-                                    item.username.isNotEmpty
-                                        ? item.username
-                                        : (item.website.isNotEmpty
-                                            ? item.website
-                                            : item.wifiSsid),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  onTap: () {
-                                    setState(() {
-                                      _selectedIndex = idx;
-                                      _selectedActionIndex = 0;
-                                    });
-                                  },
-                                  trailing: Wrap(
-                                    spacing: 4,
-                                    crossAxisAlignment: WrapCrossAlignment.center,
-                                    children: [
-                                      ...actions.asMap().entries.map((entry) {
-                                        final aIdx = entry.key;
-                                        final act = entry.value;
-                                        final isActionFocused =
-                                            isCardSelected && aIdx == _selectedActionIndex;
-                                        return Container(
-                                          decoration: BoxDecoration(
-                                            color: isActionFocused
-                                                ? theme.colorScheme.primaryContainer
-                                                : Colors.transparent,
-                                            borderRadius: BorderRadius.circular(8),
-                                            border: isActionFocused
-                                                ? Border.all(color: theme.colorScheme.primary)
-                                                : null,
-                                          ),
-                                          child: IconButton(
-                                            icon: act.isTotp
-                                                ? Text(
-                                                    TotpService.formatCode(act.value),
-                                                    style: const TextStyle(
-                                                      fontFamily: 'monospace',
-                                                      fontWeight: FontWeight.bold,
-                                                      fontSize: 11,
-                                                    ),
-                                                  )
-                                                : Icon(act.icon, size: 18),
-                                            tooltip: act.tooltip,
-                                            onPressed: () {
-                                              _copy(act.value, act.label);
-                                              Navigator.of(context).pop();
-                                            },
-                                          ),
-                                        );
-                                      }),
-                                    ],
-                                  ),
-                                ),
-                                if (isCardSelected && actions.isNotEmpty) ...[
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                                    child: Row(
-                                      children: [
-                                        _buildKeyBadge(
-                                          '↵',
-                                          label: actions[_selectedActionIndex.clamp(0, actions.length - 1)].label,
-                                          isPrimary: true,
-                                          theme: theme,
+                            clipBehavior: Clip.antiAlias,
+                            child: LayoutBuilder(
+                              builder: (context, itemConstraints) {
+                                final isNarrow = itemConstraints.maxWidth < 440;
+                                return Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    ListTile(
+                                      leading: Icon(
+                                        _iconFor(item.type),
+                                        color: isCardSelected
+                                            ? theme.colorScheme.primary
+                                            : null,
+                                      ),
+                                      title: Text(
+                                        item.title.isEmpty
+                                            ? l10n.tr('(Başlıksız)', '(Untitled)')
+                                            : item.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontWeight: isCardSelected
+                                              ? FontWeight.bold
+                                              : FontWeight.normal,
                                         ),
-                                        if (actions.length > 1) ...[
-                                          const SizedBox(width: 8),
-                                          _buildKeyBadge(
-                                            '⇥',
-                                            label: l10n.tr('Değiştir', 'Cycle'),
-                                            theme: theme,
-                                          ),
-                                        ],
-                                        const SizedBox(width: 8),
-                                        _buildKeyBadge(
-                                          '⎋',
-                                          label: l10n.tr('Kapat', 'Dismiss'),
-                                          theme: theme,
-                                        ),
-                                      ],
+                                      ),
+                                      subtitle: Text(
+                                        item.username.isNotEmpty
+                                            ? item.username
+                                            : (item.website.isNotEmpty
+                                                ? item.website
+                                                : item.wifiSsid),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      onTap: () {
+                                        setState(() {
+                                          _selectedIndex = idx;
+                                          _selectedActionIndex = 0;
+                                        });
+                                      },
+                                      trailing: isNarrow
+                                          ? null
+                                          : Wrap(
+                                              spacing: 4,
+                                              crossAxisAlignment:
+                                                  WrapCrossAlignment.center,
+                                              children: actionButtons,
+                                            ),
                                     ),
-                                  ),
-                                ],
-                              ],
+                                    if (isNarrow && actionButtons.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          14,
+                                          0,
+                                          14,
+                                          6,
+                                        ),
+                                        child: Wrap(
+                                          spacing: 4,
+                                          runSpacing: 4,
+                                          crossAxisAlignment:
+                                              WrapCrossAlignment.center,
+                                          children: actionButtons,
+                                        ),
+                                      ),
+                                    if (isCardSelected && actions.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          0,
+                                          16,
+                                          8,
+                                        ),
+                                        child: Wrap(
+                                          spacing: 8,
+                                          runSpacing: 6,
+                                          crossAxisAlignment:
+                                              WrapCrossAlignment.center,
+                                          children: [
+                                            _buildKeyBadge(
+                                              '↵',
+                                              label: actions[_selectedActionIndex
+                                                      .clamp(0, actions.length - 1)]
+                                                  .label,
+                                              isPrimary: true,
+                                              theme: theme,
+                                            ),
+                                            if (actions.length > 1)
+                                              _buildKeyBadge(
+                                                '⇥',
+                                                label: l10n.tr('Değiştir', 'Cycle'),
+                                                theme: theme,
+                                              ),
+                                            _buildKeyBadge(
+                                              '⎋',
+                                              label: l10n.tr('Kapat', 'Dismiss'),
+                                              theme: theme,
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                  ],
+                                );
+                              },
                             ),
                           );
                         },
@@ -543,11 +1234,34 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
               const Divider(height: 1),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                child: Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 10,
+                  runSpacing: 4,
                   children: [
                     Text(
-                      '↑↓ ${l10n.tr("Gezin", "Navigate")}   •   ↵ ${l10n.tr("Kopyala", "Copy")}   •   ⇥ ${l10n.tr("İşlem Değiştir", "Cycle Action")}   •   ⎋ ${l10n.tr("Kapat", "Dismiss")}',
+                      '↑↓ ${l10n.tr("Gezin", "Navigate")}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.outline,
+                        fontSize: 11,
+                      ),
+                    ),
+                    Text(
+                      '↵ ${l10n.tr("Kopyala", "Copy")}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.outline,
+                        fontSize: 11,
+                      ),
+                    ),
+                    Text(
+                      '⇥ ${l10n.tr("İşlem Değiştir", "Cycle Action")}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.outline,
+                        fontSize: 11,
+                      ),
+                    ),
+                    Text(
+                      '⎋ ${l10n.tr("Kapat", "Dismiss")}',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: theme.colorScheme.outline,
                         fontSize: 11,

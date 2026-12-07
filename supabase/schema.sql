@@ -91,3 +91,44 @@ create policy "Users can delete own vault items"
 
 -- 5. Enable Supabase Realtime for instant synchronization across devices
 alter publication supabase_realtime add table public.vault_items;
+
+-- 6. Vault Attachments Table (Zero-Knowledge Encrypted File Blobs)
+-- Plaintext attachment bytes and master keys NEVER leave the client.
+create table if not exists public.vault_attachments (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users on delete cascade not null,
+  item_id uuid references public.vault_items(id) on delete cascade not null,
+  file_name text not null,
+  mime_type text not null,
+  size_bytes bigint not null default 0,
+  sha256 text not null,
+  ciphertext text not null,
+  iv text not null,
+  mac text not null,
+  is_deleted boolean not null default false,
+  created_at timestamp with time zone not null,
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+create index if not exists idx_vault_attachments_user on public.vault_attachments(user_id);
+create index if not exists idx_vault_attachments_item on public.vault_attachments(user_id, item_id);
+
+alter table public.vault_attachments enable row level security;
+
+create policy "Users can read own vault attachments"
+  on public.vault_attachments for select
+  using (auth.uid() = user_id);
+
+create policy "Users can insert own vault attachments"
+  on public.vault_attachments for insert
+  with check (auth.uid() = user_id);
+
+create policy "Users can update own vault attachments"
+  on public.vault_attachments for update
+  using (auth.uid() = user_id);
+
+create policy "Users can delete own vault attachments"
+  on public.vault_attachments for delete
+  using (auth.uid() = user_id);
+
+alter publication supabase_realtime add table public.vault_attachments;

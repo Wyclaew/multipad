@@ -241,7 +241,7 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
     }
   }
 
-  void _showAddPasskeyDialog() {
+  Future<void> _showAddPasskeyDialog() async {
     String suggestedRpId = '';
     final web = _websiteController.text.trim();
     if (web.isNotEmpty) {
@@ -259,95 +259,18 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
       }
     }
 
-    final rpController = TextEditingController(text: suggestedRpId);
-    final userController = TextEditingController(text: _usernameController.text.trim());
-    final credIdController = TextEditingController();
-
-    showDialog<void>(
+    final newPasskey = await showDialog<VaultPasskey>(
       context: context,
-      builder: (ctx) {
-        return AlertDialog(
-          title: const Row(
-            children: [
-              Icon(Icons.fingerprint, color: Colors.purpleAccent),
-              SizedBox(width: 8),
-              Text('Passkey Ekle'),
-            ],
-          ),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Bu hesaba bir WebAuthn / FIDO2 Passkey kimliği bağlayın.',
-                  style: TextStyle(fontSize: 13),
-                ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: rpController,
-                  decoration: const InputDecoration(
-                    labelText: 'Alan Adı / RP ID (örn. google.com)',
-                    prefixIcon: Icon(Icons.language),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: userController,
-                  decoration: const InputDecoration(
-                    labelText: 'Kullanıcı Adı / E-posta',
-                    prefixIcon: Icon(Icons.person_outline),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: credIdController,
-                  decoration: const InputDecoration(
-                    labelText: 'Kimlik ID (Credential ID - İsteğe bağlı)',
-                    hintText: 'Boş bırakılırsa otomatik üretilir',
-                    prefixIcon: Icon(Icons.key),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('İptal'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final rpId = rpController.text.trim();
-                if (rpId.isEmpty) return;
-                final rawCredId = credIdController.text.trim();
-                final credId = rawCredId.isNotEmpty
-                    ? rawCredId
-                    : base64UrlEncode(
-                        List<int>.generate(16, (_) => Random.secure().nextInt(256)),
-                      );
-                final userName = userController.text.trim();
-
-                final newPasskey = VaultPasskey(
-                  id: const Uuid().v4(),
-                  credentialId: credId,
-                  rpId: rpId,
-                  rpName: rpId,
-                  userName: userName,
-                  createdAt: DateTime.now().toUtc(),
-                );
-
-                setState(() {
-                  _passkeys.add(newPasskey);
-                });
-                Navigator.pop(ctx);
-              },
-              child: const Text('Ekle'),
-            ),
-          ],
-        );
-      },
+      builder: (_) => _AddPasskeyDialog(
+        suggestedRpId: suggestedRpId,
+        initialUsername: _usernameController.text.trim(),
+      ),
     );
+    if (newPasskey != null && mounted) {
+      setState(() {
+        _passkeys.add(newPasskey);
+      });
+    }
   }
 
   Future<void> _pickReminderDate() async {
@@ -668,7 +591,11 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                Row(
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
                   children: [
                     TextButton.icon(
                       onPressed:
@@ -680,12 +607,11 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : const Icon(Icons.security, size: 18),
-                      label: const Text('Sızıntı Kontrolü (HIBP)'),
+                      label: Text(l10n.hibpCheckLabel),
                     ),
-                    const Spacer(),
                     if (_passwordLastModified != null)
                       Text(
-                        'Son değişim: ${DateFormat('dd.MM.yyyy').format(_passwordLastModified!)}',
+                        '${l10n.tr("Son değişim", "Last changed")}: ${DateFormat('dd.MM.yyyy').format(_passwordLastModified!)}',
                         style: TextStyle(fontSize: 12, color: theme.hintColor),
                       ),
                   ],
@@ -836,38 +762,53 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        children: [
-                          const Icon(
-                            Icons.fingerprint,
-                            color: Colors.purpleAccent,
-                            size: 20,
-                          ),
-                          const SizedBox(width: 8),
-                          const Expanded(
-                            child: Text(
-                              'Passkey (FIDO2 / WebAuthn)',
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
+                      SizedBox(
+                        width: double.infinity,
+                        child: Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 8,
+                          runSpacing: 4,
+                          children: [
+                            const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.fingerprint,
+                                  color: Colors.purpleAccent,
+                                  size: 20,
+                                ),
+                                SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    'Passkey (FIDO2 / WebAuthn)',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            TextButton.icon(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
                               ),
+                              icon: const Icon(Icons.add, size: 16),
+                              label: Text(l10n.addPasskey),
+                              onPressed: _showAddPasskeyDialog,
                             ),
-                          ),
-                          TextButton.icon(
-                            style: TextButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(horizontal: 8),
-                            ),
-                            icon: const Icon(Icons.add, size: 16),
-                            label: const Text('Passkey Ekle'),
-                            onPressed: _showAddPasskeyDialog,
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                       if (_passkeys.isEmpty) ...[
                         const SizedBox(height: 6),
                         Text(
-                          'Bu hesaba bağlı bir passkey yok. "Passkey Ekle" ile ekleyebilir veya Bitwarden dışa aktarımı ile otomatik içe aktarabilirsiniz.',
+                          l10n.tr(
+                            'Bu hesaba bağlı bir passkey yok. "Passkey Ekle" ile ekleyebilir veya Bitwarden dışa aktarımı ile otomatik içe aktarabilirsiniz.',
+                            'No passkey attached. Add one with "Add Passkey" or import from Bitwarden.',
+                          ),
                           style: TextStyle(
                             fontSize: 12,
                             color: theme.hintColor,
@@ -949,15 +890,18 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                             color: Colors.amber,
                           ),
                           SizedBox(width: 8),
-                          Text(
-                            'Şifre Yenileme Hatırlatıcısı',
-                            style: TextStyle(fontWeight: FontWeight.bold),
+                          Expanded(
+                            child: Text(
+                              'Şifre Yenileme Hatırlatıcısı',
+                              style: TextStyle(fontWeight: FontWeight.bold),
+                            ),
                           ),
                         ],
                       ),
                       const SizedBox(height: 12),
                       DropdownButtonFormField<int>(
                         initialValue: _reminderMode,
+                        isExpanded: true,
                         decoration: const InputDecoration(
                           isDense: true,
                           contentPadding: EdgeInsets.symmetric(
@@ -970,19 +914,29 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                             value: 0,
                             child: Text(
                               'Varsayılan Ayar (${auth.globalPasswordExpiryDays == 0 ? "Kapalı" : "${auth.globalPasswordExpiryDays} Gün"})',
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ),
                           const DropdownMenuItem(
                             value: 1,
-                            child: Text('Özel Periyot (Gün Olarak)'),
+                            child: Text(
+                              'Özel Periyot (Gün Olarak)',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                           const DropdownMenuItem(
                             value: 2,
-                            child: Text('Belirli Bir Tarih Seç'),
+                            child: Text(
+                              'Belirli Bir Tarih Seç',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                           const DropdownMenuItem(
                             value: 3,
-                            child: Text('Bu Hesap İçin Hatırlatma Yok'),
+                            child: Text(
+                              'Bu Hesap İçin Hatırlatma Yok',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         ],
                         onChanged: (val) {
@@ -1062,7 +1016,10 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                 if (passHistory.isNotEmpty) ...[
                   const SizedBox(height: 24),
                   Text(
-                    'Eski Şifre Geçmişi (${passHistory.length})',
+                    l10n.tr(
+                      'Eski Şifre Geçmişi (${passHistory.length})',
+                      'Password History (${passHistory.length})',
+                    ),
                     style: theme.textTheme.titleSmall?.copyWith(
                       fontWeight: FontWeight.bold,
                     ),
@@ -1076,13 +1033,13 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                           '•' * oldPass.length,
                           style: const TextStyle(fontFamily: 'monospace'),
                         ),
-                        subtitle: const Text('Önceki parola'),
+                        subtitle: Text(l10n.tr('Önceki parola', 'Previous password')),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             IconButton(
                               icon: const Icon(Icons.restore, size: 18),
-                              tooltip: 'Bu Parolayı Geri Yükle',
+                              tooltip: l10n.tr('Bu Parolayı Geri Yükle', 'Restore Password'),
                               onPressed: () {
                                 setState(() {
                                   _passwordController.text = oldPass;
@@ -1091,7 +1048,10 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                             ),
                             IconButton(
                               icon: const Icon(Icons.copy, size: 18),
-                              onPressed: () => _copyField(oldPass, 'Eski parola'),
+                              onPressed: () => _copyField(
+                                oldPass,
+                                l10n.tr('Eski parola', 'Previous password'),
+                              ),
                             ),
                           ],
                         ),
@@ -1104,6 +1064,136 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _AddPasskeyDialog extends StatefulWidget {
+  final String suggestedRpId;
+  final String initialUsername;
+
+  const _AddPasskeyDialog({
+    required this.suggestedRpId,
+    required this.initialUsername,
+  });
+
+  @override
+  State<_AddPasskeyDialog> createState() => _AddPasskeyDialogState();
+}
+
+class _AddPasskeyDialogState extends State<_AddPasskeyDialog> {
+  late final TextEditingController _rpController;
+  late final TextEditingController _userController;
+  late final TextEditingController _credIdController;
+
+  @override
+  void initState() {
+    super.initState();
+    _rpController = TextEditingController(text: widget.suggestedRpId);
+    _userController = TextEditingController(text: widget.initialUsername);
+    _credIdController = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _rpController.dispose();
+    _userController.dispose();
+    _credIdController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    return AlertDialog(
+      title: Row(
+        children: [
+          const Icon(Icons.fingerprint, color: Colors.purpleAccent),
+          const SizedBox(width: 8),
+          Expanded(child: Text(l10n.addPasskey)),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              l10n.tr(
+                'Bu hesaba bir WebAuthn / FIDO2 Passkey kimliği bağlayın.',
+                'Attach a WebAuthn / FIDO2 Passkey credential to this login.',
+              ),
+              style: const TextStyle(fontSize: 13),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _rpController,
+              decoration: InputDecoration(
+                labelText: l10n.tr(
+                  'Alan Adı / RP ID (örn. google.com)',
+                  'Domain / RP ID (e.g. google.com)',
+                ),
+                prefixIcon: const Icon(Icons.language),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _userController,
+              decoration: InputDecoration(
+                labelText: l10n.tr('Kullanıcı Adı / E-posta', 'Username / Email'),
+                prefixIcon: const Icon(Icons.person_outline),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _credIdController,
+              decoration: InputDecoration(
+                labelText: l10n.tr(
+                  'Kimlik ID (Credential ID - İsteğe bağlı)',
+                  'Credential ID (Optional)',
+                ),
+                hintText: l10n.tr(
+                  'Boş bırakılırsa otomatik üretilir',
+                  'Auto-generated if left blank',
+                ),
+                prefixIcon: const Icon(Icons.key),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+        FilledButton(
+          onPressed: () {
+            final rpId = _rpController.text.trim();
+            if (rpId.isEmpty) return;
+            final rawCredId = _credIdController.text.trim();
+            final credId = rawCredId.isNotEmpty
+                ? rawCredId
+                : base64UrlEncode(
+                    List<int>.generate(16, (_) => Random.secure().nextInt(256)),
+                  );
+            final userName = _userController.text.trim();
+
+            Navigator.pop(
+              context,
+              VaultPasskey(
+                id: const Uuid().v4(),
+                credentialId: credId,
+                rpId: rpId,
+                rpName: rpId,
+                userName: userName,
+                createdAt: DateTime.now().toUtc(),
+              ),
+            );
+          },
+          child: Text(l10n.add),
+        ),
+      ],
     );
   }
 }

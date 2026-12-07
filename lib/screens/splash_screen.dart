@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import '../l10n/app_localizations.dart';
 
 /// Cinematic Animated Opening/Splash Screen for MultiPad
 class SplashScreen extends StatefulWidget {
@@ -30,7 +31,7 @@ class _SplashScreenState extends State<SplashScreen>
   late final Animation<double> _fadeAnimation;
   late final Animation<double> _textFadeAnimation;
 
-  String _statusText = 'Kriptografik Bellek Başlatılıyor...';
+  int _statusStep = 0;
   Timer? _statusTimer1;
   Timer? _statusTimer2;
   Timer? _navigationTimer;
@@ -88,13 +89,13 @@ class _SplashScreenState extends State<SplashScreen>
 
     _statusTimer1 = Timer(const Duration(milliseconds: 600), () {
       if (mounted) {
-        setState(() => _statusText = 'Donanım Anahtarlığı Doğrulanıyor...');
+        setState(() => _statusStep = 1);
       }
     });
 
     _statusTimer2 = Timer(const Duration(milliseconds: 1200), () {
       if (mounted) {
-        setState(() => _statusText = 'Sıfır-Bilgi Kasası Hazır');
+        setState(() => _statusStep = 2);
       }
     });
 
@@ -138,6 +139,13 @@ class _SplashScreenState extends State<SplashScreen>
       return widget.nextScreen;
     }
 
+    final l10n = context.l10n;
+    final statusText = switch (_statusStep) {
+      0 => l10n.splashStatusInit,
+      1 => l10n.splashStatusKeystore,
+      _ => l10n.splashStatusReady,
+    };
+
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final bgGradient = isDark
         ? const RadialGradient(
@@ -174,7 +182,7 @@ class _SplashScreenState extends State<SplashScreen>
             children: [
               // Ambient animated glowing backdrop rings
               AnimatedBuilder(
-                animation: _pulseController,
+                animation: Listenable.merge([_pulseController, _rotateController]),
                 builder: (context, child) {
                   return CustomPaint(
                     size: const Size(360, 360),
@@ -278,15 +286,19 @@ class _SplashScreenState extends State<SplashScreen>
                         // Tagline
                         FadeTransition(
                           opacity: _textFadeAnimation,
-                          child: Text(
-                            'Sıfır-Bilgi Dijital Kasa & Kimlik Yöneticisi',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
-                              letterSpacing: 0.5,
-                              color: isDark
-                                  ? const Color(0xFF94A3B8)
-                                  : const Color(0xFF64748B),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 24),
+                            child: Text(
+                              l10n.splashTagline,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: 0.5,
+                                color: isDark
+                                    ? const Color(0xFF94A3B8)
+                                    : const Color(0xFF64748B),
+                              ),
                             ),
                           ),
                         ),
@@ -314,14 +326,18 @@ class _SplashScreenState extends State<SplashScreen>
                                 ),
                               ),
                               const SizedBox(height: 14),
-                              Text(
-                                _statusText,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                  color: isDark
-                                      ? const Color(0xFF64748B)
-                                      : const Color(0xFF94A3B8),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 24),
+                                child: Text(
+                                  statusText,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: isDark
+                                        ? const Color(0xFF64748B)
+                                        : const Color(0xFF94A3B8),
+                                  ),
                                 ),
                               ),
                             ],

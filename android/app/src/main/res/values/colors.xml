@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <color name="splash_bg">#0B0F19</color>
     <color name="autofill_item_bg">#FFFFFF</color>
     <color name="autofill_item_bg_pressed">#F1F5F9</color>
     <color name="autofill_text_primary">#0F172A</color>

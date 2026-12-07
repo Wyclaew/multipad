@@ -292,4 +292,98 @@ class SupabaseService {
 
     return channel;
   }
+
+  /// Fetch all encrypted vault attachments (including deletion tombstones for sync).
+  Future<List<Map<String, dynamic>>> fetchVaultAttachments() async {
+    if (_client == null || currentUser == null) return [];
+
+    final response = await _client!
+        .from('vault_attachments')
+        .select()
+        .eq('user_id', currentUser!.id)
+        .order('created_at', ascending: true);
+
+    return List<Map<String, dynamic>>.from(response);
+  }
+
+  /// Fetch a single encrypted vault attachment by ID.
+  Future<Map<String, dynamic>?> fetchVaultAttachmentById(
+    String attachmentId,
+  ) async {
+    if (_client == null || currentUser == null) return null;
+
+    final response = await _client!
+        .from('vault_attachments')
+        .select()
+        .eq('id', attachmentId)
+        .eq('user_id', currentUser!.id)
+        .maybeSingle();
+
+    if (response == null) return null;
+    return Map<String, dynamic>.from(response);
+  }
+
+  /// Upsert an encrypted vault attachment blob.
+  Future<void> upsertVaultAttachment(Map<String, dynamic> attachmentMap) async {
+    if (_client == null || currentUser == null) return;
+
+    final dataToSave = Map<String, dynamic>.from(attachmentMap);
+    dataToSave.remove('dirty');
+    dataToSave['user_id'] = currentUser!.id;
+    dataToSave['is_deleted'] =
+        dataToSave['is_deleted'] == true || dataToSave['is_deleted'] == 1;
+    dataToSave['updated_at'] = DateTime.now().toUtc().toIso8601String();
+
+    await _client!.from('vault_attachments').upsert(dataToSave);
+  }
+
+  /// Soft delete an attachment tombstone in Supabase.
+  Future<void> deleteVaultAttachment(String attachmentId) async {
+    if (_client == null || currentUser == null) return;
+
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await _client!
+        .from('vault_attachments')
+        .update({
+          'is_deleted': true,
+          'updated_at': nowIso,
+        })
+        .eq('id', attachmentId)
+        .eq('user_id', currentUser!.id);
+  }
+
+  /// Soft delete all attachment tombstones belonging to an item in Supabase.
+  Future<void> deleteVaultAttachmentsForItem(String itemId) async {
+    if (_client == null || currentUser == null) return;
+
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await _client!
+        .from('vault_attachments')
+        .update({
+          'is_deleted': true,
+          'updated_at': nowIso,
+        })
+        .eq('item_id', itemId)
+        .eq('user_id', currentUser!.id);
+  }
+
+  /// Listen to real-time changes on vault_attachments table.
+  RealtimeChannel? subscribeToVaultAttachmentChanges(
+    void Function(PostgresChangePayload payload) onData,
+  ) {
+    if (_client == null || currentUser == null) return null;
+
+    final channel =
+        _client!.channel('public:vault_attachments:${currentUser!.id}');
+    channel
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'vault_attachments',
+          callback: onData,
+        )
+        .subscribe();
+
+    return channel;
+  }
 }

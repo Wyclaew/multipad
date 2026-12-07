@@ -41,6 +41,7 @@ class FolderSelector extends StatelessWidget {
 
     return DropdownButtonFormField<String?>(
       initialValue: validId,
+      isExpanded: true,
       decoration: InputDecoration(
         labelText: l10n.tr('Klasör', 'Folder'),
         prefixIcon: const Icon(Icons.folder_outlined),
@@ -48,7 +49,10 @@ class FolderSelector extends StatelessWidget {
       items: [
         DropdownMenuItem<String?>(
           value: null,
-          child: Text(l10n.tr('Klasör Yok (Kök)', 'No Folder (Root)')),
+          child: Text(
+            l10n.tr('Klasör Yok (Kök)', 'No Folder (Root)'),
+            overflow: TextOverflow.ellipsis,
+          ),
         ),
         ...folders.map(
           (f) => DropdownMenuItem<String?>(

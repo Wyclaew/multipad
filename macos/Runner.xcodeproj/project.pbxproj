@@ -242,6 +242,7 @@
 				33CC10E92044A3C60003C045 /* Sources */,
 				33CC10EA2044A3C60003C045 /* Frameworks */,
 				33CC10EB2044A3C60003C045 /* Resources */,
+				33CC11992044D7000003C045 /* Bundle Browser Extension */,
 				33CC110E2044A8840003C045 /* Bundle Framework */,
 				3399D490228B24CF009A79C7 /* ShellScript */,
 				50729EDA812AB25A1091E905 /* [CP] Embed Pods Frameworks */,
@@ -333,6 +334,25 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		33CC11992044D7000003C045 /* Bundle Browser Extension */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle Browser Extension";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "SRC_EXT=\"${PROJECT_DIR}/../extension\"\nDST_EXT=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/extension\"\nif [ -d \"$SRC_EXT\" ]; then\n  rm -rf \"$DST_EXT\"\n  mkdir -p \"$DST_EXT/icons\"\n  for f in manifest.json background.js content.js popup.html popup.css popup.js multipad-firefox.xpi multipad-extension.zip; do\n    if [ -f \"$SRC_EXT/$f\" ]; then\n      cp \"$SRC_EXT/$f\" \"$DST_EXT/$f\"\n    fi\n  done\n  if [ -d \"$SRC_EXT/icons\" ]; then\n    cp \"$SRC_EXT/icons/\"*.png \"$DST_EXT/icons/\" 2>/dev/null || true\n  fi\nfi\n";
+		};
 		3399D490228B24CF009A79C7 /* ShellScript */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;

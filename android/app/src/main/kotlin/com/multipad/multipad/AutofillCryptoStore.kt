@@ -15,15 +15,6 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-data class AutofillCredentialEntry(
-    val id: String,
-    val title: String,
-    val website: String,
-    val username: String,
-    val password: String,
-    val totpSecret: String,
-)
-
 data class PendingCredentialEntry(
     val id: String,
     val title: String,
@@ -50,6 +41,15 @@ object AutofillCryptoStore {
     private val lock = Any()
     private val inMemoryEntries = ArrayList<AutofillCredentialEntry>()
     private val inMemoryPending = ArrayList<PendingCredentialEntry>()
+
+    @Volatile
+    private var vaultUnlocked: Boolean = false
+
+    fun isVaultUnlocked(): Boolean = vaultUnlocked
+
+    fun setVaultUnlocked(unlocked: Boolean) {
+        vaultUnlocked = unlocked
+    }
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }

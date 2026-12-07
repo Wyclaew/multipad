@@ -166,53 +166,6 @@ def create_multipad_master_logo(size=1024):
     result = final_card.resize((size, size), Image.Resampling.LANCZOS)
     return result
 
-def create_monochrome_qs_tile(size=96):
-    """
-    Renders clean monochrome vector/white icon for Android Quick Settings Tile.
-    """
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    
-    cx = size / 2
-    cy = size / 2
-    
-    # Shield outline
-    shield_top = cy - size * 0.38
-    shield_bottom = cy + size * 0.38
-    sw = size * 0.72
-    half_sw = sw / 2
-    
-    p_top_mid = (cx, shield_top + size * 0.05)
-    p_top_left = (cx - half_sw, shield_top)
-    p_top_right = (cx + half_sw, shield_top)
-    p_mid_left = (cx - half_sw, cy + size * 0.08)
-    p_mid_right = (cx + half_sw, cy + size * 0.08)
-    p_bottom = (cx, shield_bottom)
-
-    points = [p_top_left, p_top_mid, p_top_right, p_mid_right, p_bottom, p_mid_left]
-    draw.polygon(points, fill=None, outline=(255, 255, 255, 240))
-    draw.line(points + [p_top_left], fill=(255, 255, 255, 255), width=max(2, int(size * 0.06)))
-    
-    # Padlock core in center
-    body_w = size * 0.32
-    body_h = size * 0.25
-    body_box = [cx - body_w / 2, cy - size * 0.02, cx + body_w / 2, cy - size * 0.02 + body_h]
-    draw.rounded_rectangle(body_box, radius=int(size * 0.05), fill=(255, 255, 255, 255))
-    
-    # Shackle
-    shackle_r = size * 0.12
-    shackle_box = [cx - shackle_r, cy - size * 0.15 - shackle_r,
-                   cx + shackle_r, cy - size * 0.15 + shackle_r]
-    draw.arc(shackle_box, start=180, end=0, fill=(255, 255, 255, 255), width=max(2, int(size * 0.05)))
-    
-    # Cutout keyhole (transparent)
-    key_cy = cy + size * 0.09
-    key_r = size * 0.04
-    draw.ellipse([cx - key_r, key_cy - key_r, cx + key_r, key_cy + key_r], fill=(0, 0, 0, 255))
-    draw.rectangle([cx - key_r * 0.5, key_cy, cx + key_r * 0.5, key_cy + key_r * 1.6], fill=(0, 0, 0, 255))
-    
-    return img
-
 def main():
     print("Generating master MultiPad brand logo (1024x1024)...")
     master_logo = create_multipad_master_logo(1024)
@@ -235,12 +188,6 @@ def main():
         os.makedirs(os.path.dirname(path), exist_ok=True)
         master_logo.resize((sz, sz), Image.Resampling.LANCZOS).save(path, "PNG")
         print(f"Saved Android icon: {path} ({sz}x{sz})")
-
-    # Android Quick Settings Tile Icon
-    qs_icon = create_monochrome_qs_tile(96)
-    os.makedirs("android/app/src/main/res/drawable", exist_ok=True)
-    qs_icon.save("android/app/src/main/res/drawable/ic_qs_tile.png", "PNG")
-    print("Saved Android Quick Settings tile icon: android/app/src/main/res/drawable/ic_qs_tile.png")
 
     # 2. macOS AppIcon AppIconSet
     macos_sizes = {

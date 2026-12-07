@@ -160,22 +160,54 @@ class OfflineStorageService {
 
   // --- Encrypted File Attachments in SQLite ---
 
-  static Future<void> upsertAttachment(Map<String, dynamic> attachment) async {
+  static Map<String, dynamic> _attachmentRowToMap(Map<String, Object?> row) {
+    return {
+      'id': row['id'] as String,
+      if (row['user_id'] != null) 'user_id': row['user_id'] as String,
+      'item_id': row['item_id'] as String,
+      'file_name': row['file_name'] as String,
+      'mime_type': row['mime_type'] as String,
+      'size_bytes': (row['size_bytes'] as num?)?.toInt() ?? 0,
+      'sha256': row['sha256'] as String,
+      'ciphertext': row['ciphertext'] as String,
+      'iv': row['iv'] as String,
+      'mac': row['mac'] as String,
+      'is_deleted': (row['is_deleted'] as int? ?? 0) == 1,
+      'dirty': (row['dirty'] as int? ?? 0) == 1,
+      'created_at': row['created_at'] as String,
+      if (row['updated_at'] != null) 'updated_at': row['updated_at'] as String,
+    };
+  }
+
+  static Future<void> upsertAttachment(
+    Map<String, dynamic> attachment, {
+    bool? dirty,
+    bool? isDeleted,
+  }) async {
     return _sync(() async {
       final db = await DatabaseService.database;
+      final effectiveDirty =
+          dirty ?? (attachment['dirty'] == true || attachment['dirty'] == 1);
+      final effectiveDeleted = isDeleted ??
+          (attachment['is_deleted'] == true || attachment['is_deleted'] == 1);
+      final nowIso = DateTime.now().toUtc().toIso8601String();
       await db.insert(
         'vault_attachments',
         {
           'id': attachment['id'] as String,
+          'user_id': attachment['user_id']?.toString(),
           'item_id': attachment['item_id'] as String,
           'file_name': attachment['file_name'] as String,
           'mime_type': attachment['mime_type'] as String,
-          'size_bytes': attachment['size_bytes'] as int,
+          'size_bytes': (attachment['size_bytes'] as num?)?.toInt() ?? 0,
           'sha256': attachment['sha256'] as String,
           'ciphertext': attachment['ciphertext'] as String,
           'iv': attachment['iv'] as String,
           'mac': attachment['mac'] as String,
-          'created_at': attachment['created_at'] as String,
+          'is_deleted': effectiveDeleted ? 1 : 0,
+          'dirty': effectiveDirty ? 1 : 0,
+          'created_at': attachment['created_at']?.toString() ?? nowIso,
+          'updated_at': attachment['updated_at']?.toString() ?? nowIso,
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
@@ -187,12 +219,12 @@ class OfflineStorageService {
       final db = await DatabaseService.database;
       final rows = await db.query(
         'vault_attachments',
-        where: 'id = ?',
+        where: 'id = ? AND is_deleted = 0',
         whereArgs: [id],
         limit: 1,
       );
       if (rows.isEmpty) return null;
-      return Map<String, dynamic>.from(rows.first);
+      return _attachmentRowToMap(rows.first);
     });
   }
 
@@ -203,11 +235,71 @@ class OfflineStorageService {
       final db = await DatabaseService.database;
       final rows = await db.query(
         'vault_attachments',
-        where: 'item_id = ?',
+        where: 'item_id = ? AND is_deleted = 0',
         whereArgs: [itemId],
         orderBy: 'created_at ASC',
       );
-      return rows.map((e) => Map<String, dynamic>.from(e)).toList();
+      return rows.map(_attachmentRowToMap).toList();
+    });
+  }
+
+  static Future<List<Map<String, dynamic>>> loadAllAttachments({
+    bool includeDeleted = false,
+  }) async {
+    return _sync(() async {
+      final db = await DatabaseService.database;
+      final rows = await db.query(
+        'vault_attachments',
+        where: includeDeleted ? null : 'is_deleted = 0',
+        orderBy: 'created_at ASC',
+      );
+      return rows.map(_attachmentRowToMap).toList();
+    });
+  }
+
+  static Future<void> markAttachmentSynced(String id) async {
+    return _sync(() async {
+      final db = await DatabaseService.database;
+      await db.update(
+        'vault_attachments',
+        {'dirty': 0},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    });
+  }
+
+  static Future<void> markAttachmentDeletedLocally(String id) async {
+    return _sync(() async {
+      final db = await DatabaseService.database;
+      await db.update(
+        'vault_attachments',
+        {
+          'is_deleted': 1,
+          'dirty': 1,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    });
+  }
+
+  static Future<void> markAttachmentsDeletedForItemLocally(
+    String itemId,
+  ) async {
+    return _sync(() async {
+      final db = await DatabaseService.database;
+      await db.update(
+        'vault_attachments',
+        {
+          'is_deleted': 1,
+          'dirty': 1,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        where: 'item_id = ?',
+        whereArgs: [itemId],
+      );
     });
   }
 
@@ -226,6 +318,86 @@ class OfflineStorageService {
         where: 'item_id = ?',
         whereArgs: [itemId],
       );
+    });
+  }
+
+  /// Atomically commits re-encrypted items and attachments inside a single SQLite transaction.
+  /// If any insert or constraint fails, SQLite rolls back all mutations completely.
+  static Future<void> applyAtomicRekey({
+    required List<Map<String, dynamic>> items,
+    required List<Map<String, dynamic>> attachments,
+  }) async {
+    return _sync(() async {
+      final db = await DatabaseService.database;
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+      await db.transaction((txn) async {
+        await txn.delete('vault_items');
+        for (final itemMap in items) {
+          final id = itemMap['id']?.toString() ?? '';
+          if (id.isEmpty) {
+            throw StateError('Invalid item id during atomic rekey.');
+          }
+          await txn.insert(
+            'vault_items',
+            {
+              'id': id,
+              'user_id': itemMap['user_id']?.toString(),
+              'item_type': itemMap['item_type']?.toString() ?? 'note',
+              'encrypted_payload':
+                  itemMap['encrypted_payload']?.toString() ?? '',
+              'iv': itemMap['iv']?.toString() ?? '',
+              'mac': itemMap['mac']?.toString() ?? '',
+              'is_deleted':
+                  (itemMap['is_deleted'] == true || itemMap['is_deleted'] == 1)
+                      ? 1
+                      : 0,
+              'client_updated_at': itemMap['client_updated_at']?.toString() ??
+                  nowIso,
+              'dirty':
+                  (itemMap['dirty'] == true || itemMap['dirty'] == 1) ? 1 : 0,
+              'base_hash': itemMap['base_hash']?.toString(),
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+
+        for (final att in attachments) {
+          final attId = att['id']?.toString() ?? '';
+          final itemId = att['item_id']?.toString() ?? '';
+          final rawCiphertext = att['ciphertext'];
+          final ciphertext = rawCiphertext?.toString() ?? '';
+          final iv = att['iv']?.toString() ?? '';
+          final mac = att['mac']?.toString() ?? '';
+          if (attId.isEmpty ||
+              itemId.isEmpty ||
+              rawCiphertext == null ||
+              iv.isEmpty ||
+              mac.isEmpty) {
+            throw StateError('Invalid attachment payload during atomic rekey.');
+          }
+          await txn.insert(
+            'vault_attachments',
+            {
+              'id': attId,
+              'user_id': att['user_id']?.toString(),
+              'item_id': itemId,
+              'file_name': att['file_name'] as String,
+              'mime_type': att['mime_type'] as String,
+              'size_bytes': (att['size_bytes'] as num?)?.toInt() ?? 0,
+              'sha256': att['sha256'] as String,
+              'ciphertext': ciphertext,
+              'iv': iv,
+              'mac': mac,
+              'is_deleted':
+                  (att['is_deleted'] == true || att['is_deleted'] == 1) ? 1 : 0,
+              'dirty': (att['dirty'] == false || att['dirty'] == 0) ? 0 : 1,
+              'created_at': att['created_at']?.toString() ?? nowIso,
+              'updated_at': att['updated_at']?.toString() ?? nowIso,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      });
     });
   }
 

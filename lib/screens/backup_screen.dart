@@ -30,11 +30,17 @@ class _BackupScreenState extends State<BackupScreen> {
   }
 
   Future<void> _exportBackup() async {
+    final l10n = context.l10n;
     final pass = _exportPasswordController.text.trim();
     if (pass.length < 8) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Yedekleme şifresi en az 8 karakter olmalıdır.'),
+        SnackBar(
+          content: Text(
+            l10n.tr(
+              'Yedekleme şifresi en az 8 karakter olmalıdır.',
+              'Backup password must be at least 8 characters.',
+            ),
+          ),
         ),
       );
       return;
@@ -45,7 +51,9 @@ class _BackupScreenState extends State<BackupScreen> {
       final auth = context.read<AuthProvider>();
       final vault = context.read<VaultProvider>();
       if (auth.isDuressMode) {
-        throw Exception('Bu modda yedek alınamaz.');
+        throw Exception(
+          l10n.tr('Bu modda yedek alınamaz.', 'Backup is disabled in duress mode.'),
+        );
       }
       final backupService = BackupService(auth.cryptoService);
       final pkg = await backupService.exportEncryptedBackup(
@@ -55,15 +63,22 @@ class _BackupScreenState extends State<BackupScreen> {
       setState(() => _exportedPackage = pkg);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Şifreli Argon2id/AES-GCM yedeği oluşturuldu!'),
+          SnackBar(
+            content: Text(
+              l10n.tr(
+                'Şifreli Argon2id/AES-GCM yedeği oluşturuldu!',
+                'Encrypted Argon2id/AES-GCM backup created!',
+              ),
+            ),
           ),
         );
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Yedekleme hatası: $e')),
+          SnackBar(
+            content: Text(l10n.tr('Yedekleme hatası: $e', 'Backup error: $e')),
+          ),
         );
       }
     } finally {
@@ -72,12 +87,18 @@ class _BackupScreenState extends State<BackupScreen> {
   }
 
   Future<void> _importBackup() async {
+    final l10n = context.l10n;
     final pkg = _importDataController.text.trim();
     final pass = _importPasswordController.text.trim();
     if (pkg.isEmpty || pass.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Yedek verisini ve şifresini eksiksiz girin.'),
+        SnackBar(
+          content: Text(
+            l10n.tr(
+              'Yedek verisini ve şifresini eksiksiz girin.',
+              'Enter both the backup payload and backup password.',
+            ),
+          ),
         ),
       );
       return;
@@ -93,15 +114,16 @@ class _BackupScreenState extends State<BackupScreen> {
         backupPassword: pass,
       );
 
-      for (final item in importedItems) {
-        await vault.saveItem(item);
-      }
+      final count = await vault.importBulk(itemsToImport: importedItems);
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              '${importedItems.length} öğe başarıyla kasanıza aktarıldı!',
+              l10n.tr(
+                '$count öğe başarıyla kasanıza aktarıldı!',
+                '$count items successfully imported into your vault!',
+              ),
             ),
           ),
         );
@@ -113,7 +135,10 @@ class _BackupScreenState extends State<BackupScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Geri yükleme hatası: ${e.toString().replaceAll("Exception: ", "")}',
+              l10n.tr(
+                'Geri yükleme hatası: ${e.toString().replaceAll("Exception: ", "")}',
+                'Restore error: ${e.toString().replaceAll("Exception: ", "")}',
+              ),
             ),
           ),
         );
@@ -142,38 +167,51 @@ class _BackupScreenState extends State<BackupScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const Row(
+                      Row(
                         children: [
-                          Icon(Icons.cloud_upload_outlined, color: Colors.indigoAccent),
-                          SizedBox(width: 8),
-                          Text(
-                            'Şifreli Yedek Oluştur (Dışa Aktar)',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 16,
+                          const Icon(Icons.cloud_upload_outlined, color: Colors.indigoAccent),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              l10n.createBackupTitle,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 16,
+                              ),
                             ),
                           ),
                         ],
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        'Tüm notlar, şifreler, kartlar, klasörler ve özel alanlar Argon2id + AES-256-GCM ile şifrelenerek taşınabilir pakete dönüştürülür.',
+                        l10n.tr(
+                          'Tüm notlar, şifreler, kartlar, klasörler, özel alanlar ve şifreli dosya ekleri Argon2id + AES-256-GCM ile şifrelenerek taşınabilir pakete dönüştürülür.',
+                          'All notes, logins, cards, folders, custom fields, and encrypted attachments are packaged with Argon2id + AES-256-GCM.',
+                        ),
                         style: TextStyle(fontSize: 13, color: theme.hintColor),
                       ),
                       const SizedBox(height: 16),
                       TextField(
                         controller: _exportPasswordController,
                         obscureText: true,
-                        decoration: const InputDecoration(
-                          labelText: 'Yedek Şifresi (en az 8 karakter)',
-                          prefixIcon: Icon(Icons.lock_outline),
+                        decoration: InputDecoration(
+                          labelText: l10n.tr(
+                            'Yedek Şifresi (en az 8 karakter)',
+                            'Backup Password (min 8 characters)',
+                          ),
+                          prefixIcon: const Icon(Icons.lock_outline),
                         ),
                       ),
                       const SizedBox(height: 12),
                       FilledButton.icon(
                         onPressed: _isWorking ? null : _exportBackup,
                         icon: const Icon(Icons.download),
-                        label: const Text('Şifreli Yedek Paketi Üret'),
+                        label: Text(
+                          l10n.tr(
+                            'Şifreli Yedek Paketi Üret',
+                            'Generate Encrypted Backup',
+                          ),
+                        ),
                       ),
                       if (_exportedPackage != null) ...[
                         const SizedBox(height: 14),
@@ -201,15 +239,20 @@ class _BackupScreenState extends State<BackupScreen> {
                             );
                             if (!context.mounted) return;
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
+                              SnackBar(
                                 content: Text(
-                                  'Yedek paketi panoya kopyalandı (120 sn sonra temizlenir)!',
+                                  l10n.copiedWithTimeout(
+                                    l10n.tr('Yedek paketi', 'Backup package'),
+                                    120,
+                                  ),
                                 ),
                               ),
                             );
                           },
                           icon: const Icon(Icons.copy),
-                          label: const Text('Yedeği Panoya Kopyala'),
+                          label: Text(
+                            l10n.tr('Yedeği Panoya Kopyala', 'Copy Backup to Clipboard'),
+                          ),
                         ),
                       ],
                     ],
@@ -223,15 +266,17 @@ class _BackupScreenState extends State<BackupScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const Row(
+                      Row(
                         children: [
-                          Icon(Icons.restore_page_outlined, color: Colors.teal),
-                          SizedBox(width: 8),
-                          Text(
-                            'Şifreli Yedeği Geri Yükle (İçe Aktar)',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 16,
+                          const Icon(Icons.restore_page_outlined, color: Colors.teal),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              l10n.restoreBackupTitle,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 16,
+                              ),
                             ),
                           ),
                         ],
@@ -244,8 +289,11 @@ class _BackupScreenState extends State<BackupScreen> {
                           fontFamily: 'monospace',
                           fontSize: 12,
                         ),
-                        decoration: const InputDecoration(
-                          labelText: 'JSON Yedek Verisini Buraya Yapıştırın',
+                        decoration: InputDecoration(
+                          labelText: l10n.tr(
+                            'JSON Yedek Verisini Buraya Yapıştırın',
+                            'Paste Encrypted JSON Backup Here',
+                          ),
                           alignLabelWithHint: true,
                         ),
                       ),
@@ -253,9 +301,9 @@ class _BackupScreenState extends State<BackupScreen> {
                       TextField(
                         controller: _importPasswordController,
                         obscureText: true,
-                        decoration: const InputDecoration(
-                          labelText: 'Yedekleme Şifresi',
-                          prefixIcon: Icon(Icons.vpn_key_outlined),
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('Yedekleme Şifresi', 'Backup Password'),
+                          prefixIcon: const Icon(Icons.vpn_key_outlined),
                         ),
                       ),
                       const SizedBox(height: 14),
@@ -270,7 +318,9 @@ class _BackupScreenState extends State<BackupScreen> {
                                 ),
                               )
                             : const Icon(Icons.upload_file),
-                        label: const Text('Yedeği Çöz ve Kasaya Ekle'),
+                        label: Text(
+                          l10n.tr('Yedeği Çöz ve Kasaya Ekle', 'Decrypt & Import Backup'),
+                        ),
                       ),
                     ],
                   ),

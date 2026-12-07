@@ -10,10 +10,18 @@ import '../services/update_service.dart';
 
 class UpdateDialog extends StatefulWidget {
   final UpdateInfo info;
+  @visibleForTesting
+  final Future<String> Function(
+    ReleaseAsset asset, {
+    required bool installImmediately,
+    void Function(double progress)? onProgress,
+    void Function(String status)? onStatus,
+  })? installExecutor;
 
   const UpdateDialog({
     super.key,
     required this.info,
+    this.installExecutor,
   });
 
   /// Displays the standalone responsive UpdateDialog.
@@ -44,6 +52,14 @@ class _UpdateDialogState extends State<UpdateDialog> {
     super.dispose();
   }
 
+  AuthProvider? _tryReadAuth(BuildContext context) {
+    try {
+      return context.read<AuthProvider?>();
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _startDownload() async {
     final asset = widget.info.platformAsset;
     if (asset == null) return;
@@ -58,6 +74,19 @@ class _UpdateDialogState extends State<UpdateDialog> {
 
     try {
       Future<String> action() {
+        final executor = widget.installExecutor;
+        if (executor != null) {
+          return executor(
+            asset,
+            installImmediately: false,
+            onProgress: (p) {
+              if (mounted) setState(() => _progress = p);
+            },
+            onStatus: (s) {
+              if (mounted) setState(() => _statusMessage = s);
+            },
+          );
+        }
         return UpdateService.downloadAndInstall(
           asset,
           inPlace: true,
@@ -71,14 +100,10 @@ class _UpdateDialogState extends State<UpdateDialog> {
         );
       }
 
-      try {
-        final auth = context.read<AuthProvider?>();
-        if (auth != null) {
-          await auth.runWithoutAutoLockUntilResumed(action);
-        } else {
-          await action();
-        }
-      } catch (_) {
+      final auth = _tryReadAuth(context);
+      if (auth != null) {
+        await auth.runWithoutAutoLockUntilResumed(action);
+      } else {
         await action();
       }
 
@@ -117,6 +142,16 @@ class _UpdateDialogState extends State<UpdateDialog> {
 
     try {
       Future<String> action() {
+        final executor = widget.installExecutor;
+        if (executor != null) {
+          return executor(
+            asset,
+            installImmediately: true,
+            onStatus: (s) {
+              if (mounted) setState(() => _statusMessage = s);
+            },
+          );
+        }
         return UpdateService.downloadAndInstall(
           asset,
           inPlace: true,
@@ -127,17 +162,10 @@ class _UpdateDialogState extends State<UpdateDialog> {
         );
       }
 
-      String resultMsg;
-      try {
-        final auth = context.read<AuthProvider?>();
-        if (auth != null) {
-          resultMsg = await auth.runWithoutAutoLockUntilResumed(action);
-        } else {
-          resultMsg = await action();
-        }
-      } catch (_) {
-        resultMsg = await action();
-      }
+      final auth = _tryReadAuth(context);
+      final String resultMsg = auth != null
+          ? await auth.runWithoutAutoLockUntilResumed(action)
+          : await action();
 
       if (!mounted) return;
       setState(() {
@@ -162,12 +190,19 @@ class _UpdateDialogState extends State<UpdateDialog> {
     final asset = widget.info.platformAsset;
     final hasExpectedSha =
         asset?.expectedSha256 != null && asset!.expectedSha256!.isNotEmpty;
+    final isNarrow = MediaQuery.sizeOf(context).width < 400;
+    final hPad = isNarrow ? 16.0 : 24.0;
 
     return AlertDialog(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 12),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-      actionsPadding: const EdgeInsets.fromLTRB(24, 16, 24, 20),
+      insetPadding: EdgeInsets.symmetric(
+        horizontal: isNarrow ? 16 : 40,
+        vertical: 24,
+      ),
+      titlePadding: EdgeInsets.fromLTRB(hPad, isNarrow ? 20 : 24, hPad, 12),
+      contentPadding: EdgeInsets.symmetric(horizontal: hPad, vertical: 8),
+      actionsPadding: EdgeInsets.fromLTRB(hPad, 12, hPad, isNarrow ? 16 : 20),
+      actionsOverflowButtonSpacing: 8,
       title: Row(
         children: [
           Container(
@@ -192,7 +227,10 @@ class _UpdateDialogState extends State<UpdateDialog> {
         ],
       ),
       content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 480, minWidth: 320),
+        constraints: BoxConstraints(
+          maxWidth: 480,
+          minWidth: isNarrow ? 0 : 280,
+        ),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -208,8 +246,10 @@ class _UpdateDialogState extends State<UpdateDialog> {
                     color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6),
                   ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+                child: Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
                   children: [
                     Text(
                       widget.info.currentVersion,
@@ -218,13 +258,11 @@ class _UpdateDialogState extends State<UpdateDialog> {
                         fontWeight: FontWeight.w500,
                       ),
                     ),
-                    const SizedBox(width: 8),
                     Icon(
                       Icons.arrow_forward_rounded,
                       size: 16,
                       color: theme.colorScheme.primary,
                     ),
-                    const SizedBox(width: 8),
                     Text(
                       widget.info.latestVersion,
                       style: theme.textTheme.bodyMedium?.copyWith(
@@ -239,9 +277,12 @@ class _UpdateDialogState extends State<UpdateDialog> {
               if (asset != null) ...[
                 const SizedBox(height: 12),
                 // File Size & SHA-256 Badge Row
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    if (asset.size > 0) ...[
+                    if (asset.size > 0)
                       Container(
                         padding: const EdgeInsets.symmetric(
                             horizontal: 8, vertical: 4),
@@ -267,58 +308,54 @@ class _UpdateDialogState extends State<UpdateDialog> {
                           ],
                         ),
                       ),
-                      const SizedBox(width: 8),
-                    ],
-                    Expanded(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
-                        decoration: BoxDecoration(
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: hasExpectedSha
+                            ? Colors.green.withValues(alpha: 0.1)
+                            : Colors.orange.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
                           color: hasExpectedSha
-                              ? Colors.green.withValues(alpha: 0.1)
-                              : Colors.orange.withValues(alpha: 0.1),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
+                              ? Colors.green.withValues(alpha: 0.4)
+                              : Colors.orange.withValues(alpha: 0.4),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            hasExpectedSha
+                                ? Icons.verified_user_rounded
+                                : Icons.info_outline_rounded,
+                            size: 14,
                             color: hasExpectedSha
-                                ? Colors.green.withValues(alpha: 0.4)
-                                : Colors.orange.withValues(alpha: 0.4),
+                                ? Colors.green
+                                : Colors.orange,
                           ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
                               hasExpectedSha
-                                  ? Icons.verified_user_rounded
-                                  : Icons.info_outline_rounded,
-                              size: 14,
-                              color: hasExpectedSha
-                                  ? Colors.green
-                                  : Colors.orange,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                hasExpectedSha
-                                    ? l10n.tr(
-                                        'SHA-256 Doğrulandı',
-                                        'SHA-256 Verified',
-                                      )
-                                    : l10n.tr(
-                                        'SHA-256 Özeti Yok',
-                                        'No SHA-256 Digest',
-                                      ),
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: hasExpectedSha
-                                      ? Colors.green.shade800
-                                      : Colors.orange.shade800,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                                overflow: TextOverflow.ellipsis,
+                                  ? l10n.tr(
+                                      'SHA-256 Doğrulandı',
+                                      'SHA-256 Verified',
+                                    )
+                                  : l10n.tr(
+                                      'SHA-256 Özeti Yok',
+                                      'No SHA-256 Digest',
+                                    ),
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: hasExpectedSha
+                                    ? Colors.green.shade800
+                                    : Colors.orange.shade800,
+                                fontWeight: FontWeight.w600,
                               ),
+                              overflow: TextOverflow.ellipsis,
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -443,25 +480,38 @@ class _UpdateDialogState extends State<UpdateDialog> {
                         ),
                       ),
                       const SizedBox(height: 8),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [
-                          OutlinedButton(
-                            onPressed: () async {
-                              await NativeBridgeService.openAndroidAutofillSettings();
-                            },
-                            child: Text(
-                              l10n.tr('Ayarları Aç', 'Open Settings'),
+                      SizedBox(
+                        width: double.infinity,
+                        child: Wrap(
+                          alignment: WrapAlignment.end,
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            OutlinedButton(
+                              onPressed: () async {
+                                final auth = _tryReadAuth(context);
+                                if (auth != null) {
+                                  await auth.runWithoutAutoLockUntilResumed(
+                                    () => NativeBridgeService
+                                        .openUnknownAppSourcesSettings(),
+                                  );
+                                } else {
+                                  await NativeBridgeService
+                                      .openUnknownAppSourcesSettings();
+                                }
+                              },
+                              child: Text(
+                                l10n.tr('Ayarları Aç', 'Open Settings'),
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          FilledButton(
-                            onPressed: _triggerInstall,
-                            child: Text(
-                              l10n.tr('Tekrar Dene', 'Retry'),
+                            FilledButton(
+                              onPressed: _triggerInstall,
+                              child: Text(
+                                l10n.tr('Tekrar Dene', 'Retry'),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ],
                   ),
@@ -488,22 +538,22 @@ class _UpdateDialogState extends State<UpdateDialog> {
           onPressed: () async {
             final uri = Uri.tryParse(widget.info.htmlUrl);
             if (uri != null) {
-              try {
-                final auth = context.read<AuthProvider?>();
-                if (auth != null) {
-                  await auth.runWithoutAutoLockUntilResumed(
-                    () => launchUrl(uri, mode: LaunchMode.externalApplication),
-                  );
-                } else {
-                  await launchUrl(uri, mode: LaunchMode.externalApplication);
-                }
-              } catch (_) {
+              final auth = _tryReadAuth(context);
+              if (auth != null) {
+                await auth.runWithoutAutoLockUntilResumed(
+                  () => launchUrl(uri, mode: LaunchMode.externalApplication),
+                );
+              } else {
                 await launchUrl(uri, mode: LaunchMode.externalApplication);
               }
             }
           },
           icon: const Icon(Icons.open_in_new_rounded, size: 16),
-          label: Text(l10n.tr('GitHub Sürüm Notları', 'GitHub Release')),
+          label: Text(
+            l10n.tr('GitHub Sürüm Notları', 'GitHub Release'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
         ),
         if (asset != null)
           FilledButton.icon(
@@ -535,6 +585,8 @@ class _UpdateDialogState extends State<UpdateDialog> {
                           : l10n.tr('Yükle ve Yeniden Başlat',
                               'Install & Relaunch'))
                       : l10n.tr('İndir & Hazırla', 'Download & Prepare')),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
           ),
       ],

@@ -1,9 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../l10n/app_localizations.dart';
 import '../models/vault_item.dart';
+import '../providers/settings_provider.dart';
 import '../providers/vault_provider.dart';
+import '../services/clipboard_service.dart';
 
 class PendingCaptureDialog extends StatefulWidget {
   final Map<String, dynamic> captured;
@@ -91,12 +92,23 @@ class _PendingCaptureDialogState extends State<PendingCaptureDialog> {
     super.dispose();
   }
 
-  void _copyToClipboard(String text, String label, AppLocalizations l10n) {
+  Future<void> _copyToClipboard(
+    String text,
+    String label,
+    AppLocalizations l10n,
+  ) async {
     if (text.isEmpty) return;
-    Clipboard.setData(ClipboardData(text: text));
+    var timeout = ClipboardService.defaultTimeoutSeconds;
+    try {
+      timeout = context.read<SettingsProvider>().clipboardTimeoutSeconds;
+    } catch (_) {
+      // Widget tests may pump PendingCaptureDialog without SettingsProvider.
+    }
+    await ClipboardService.copySecurely(text, timeoutSeconds: timeout);
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('$label ${l10n.copied.toLowerCase()}'),
+        content: Text(l10n.copiedWithTimeout(label, timeout)),
         duration: const Duration(seconds: 2),
         behavior: SnackBarBehavior.floating,
       ),

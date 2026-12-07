@@ -1,5 +1,6 @@
 import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
+import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
 import 'package:flutter/material.dart';
 import '../services/native_bridge_service.dart';
 
@@ -34,11 +35,36 @@ class DesktopTitleBar extends StatefulWidget implements PreferredSizeWidget {
 
 class _DesktopTitleBarState extends State<DesktopTitleBar> {
   bool _isMaximized = false;
+  Offset? _dragStartPos;
+  bool _dragStarted = false;
 
   @override
   void initState() {
     super.initState();
-    _checkMaximizedState();
+    final isMac = DesktopTitleBar.debugIsMacOS ?? (!kIsWeb && Platform.isMacOS);
+    final isWin =
+        DesktopTitleBar.debugIsWindows ?? (!kIsWeb && Platform.isWindows);
+    if (isMac || isWin) {
+      NativeBridgeService.addWindowMaximizedListener(
+        _handleWindowMaximizedChanged,
+      );
+      NativeBridgeService.ensureHandlerRegistered();
+      _checkMaximizedState();
+    }
+  }
+
+  @override
+  void dispose() {
+    NativeBridgeService.removeWindowMaximizedListener(
+      _handleWindowMaximizedChanged,
+    );
+    super.dispose();
+  }
+
+  void _handleWindowMaximizedChanged(bool isMaximized) {
+    if (mounted && isMaximized != _isMaximized) {
+      setState(() => _isMaximized = isMaximized);
+    }
   }
 
   Future<void> _checkMaximizedState() async {
@@ -85,39 +111,77 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> {
 
           // Draggable area & title
           Expanded(
-            child: GestureDetector(
+            child: Listener(
               behavior: HitTestBehavior.translucent,
-              onPanStart: (_) => NativeBridgeService.windowStartDragging(),
-              onDoubleTap: () async {
-                await NativeBridgeService.windowMaximize();
-                await _checkMaximizedState();
+              onPointerDown: (event) {
+                if ((event.buttons & kSecondaryMouseButton) == 0) {
+                  _dragStartPos = event.position;
+                  _dragStarted = false;
+                }
               },
-              child: Row(
-                children: [
-                  const SizedBox(width: 8),
-                  if (widget.title != null)
-                    widget.title!
-                  else
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.shield_outlined,
-                          size: 15,
-                          color: theme.colorScheme.primary,
+              onPointerMove: (event) {
+                if (_dragStartPos != null && !_dragStarted) {
+                  if ((event.position - _dragStartPos!).distance >= 3.0) {
+                    _dragStarted = true;
+                    NativeBridgeService.windowStartDragging();
+                  }
+                }
+              },
+              onPointerUp: (_) {
+                _dragStartPos = null;
+                _dragStarted = false;
+              },
+              onPointerCancel: (_) {
+                _dragStartPos = null;
+                _dragStarted = false;
+              },
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onDoubleTap: () async {
+                  await NativeBridgeService.windowMaximize();
+                  await _checkMaximizedState();
+                },
+                child: Row(
+                  children: [
+                    const SizedBox(width: 8),
+                    if (widget.title != null)
+                      Flexible(child: widget.title!)
+                    else
+                      Flexible(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(4),
+                              child: Image.asset(
+                                'assets/images/multipad_logo.png',
+                                width: 16,
+                                height: 16,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => Icon(
+                                  Icons.shield_outlined,
+                                  size: 15,
+                                  color: theme.colorScheme.primary,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                'MultiPad',
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: -0.2,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 6),
-                        Text(
-                          'MultiPad',
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -0.2,
-                          ),
-                        ),
-                      ],
-                    ),
-                  const Spacer(),
-                ],
+                      ),
+                    const Spacer(),
+                  ],
+                ),
               ),
             ),
           ),

@@ -340,6 +340,9 @@ class UpdateService {
   /// or falls back to '/Applications/MultiPad.app'.
   static String getMacOsAppBundlePath({String? executablePath}) {
     final exePath = executablePath ?? Platform.resolvedExecutable;
+    if (exePath.contains('/AppTranslocation/')) {
+      return '/Applications/MultiPad.app';
+    }
     var dir = Directory(exePath);
     while (dir.path != '/' && dir.path != '.') {
       if (dir.path.endsWith('.app')) {
@@ -372,13 +375,15 @@ class UpdateService {
             : getTemporaryDirectory()))
         .path;
     final scriptFile = File(p.join(tmpDir, 'multipad_mac_update.sh'));
+    final pkgQuoted = _shDoubleQuote(dmgOrZipPath);
+    final targetQuoted = _shDoubleQuote(targetApp);
 
     final scriptContent = '''
 #!/bin/bash
 set -e
 PID="$currentPid"
-PKG="$dmgOrZipPath"
-TARGET="$targetApp"
+PKG=$pkgQuoted
+TARGET=$targetQuoted
 
 if [ -n "\$PID" ] && [ "\$PID" -gt 0 ] 2>/dev/null; then
   while kill -0 "\$PID" 2>/dev/null; do
@@ -386,13 +391,20 @@ if [ -n "\$PID" ] && [ "\$PID" -gt 0 ] 2>/dev/null; then
   done
 fi
 
-MOUNT_DIR="/tmp/multipad_dmg_mount_\$\$"
-mkdir -p "\$MOUNT_DIR"
+MOUNT_DIR=\$(mktemp -d "\${TMPDIR:-/tmp}/multipad_dmg_mount.XXXXXX")
+STAGE_TMP=""
+STAGE_DIR=""
 
 cleanup() {
-  if [ -d "\$MOUNT_DIR" ]; then
+  if [ -n "\$MOUNT_DIR" ] && [ -d "\$MOUNT_DIR" ]; then
     hdiutil detach "\$MOUNT_DIR" -force 2>/dev/null || true
     rm -rf "\$MOUNT_DIR"
+  fi
+  if [ -n "\$STAGE_TMP" ] && [ -d "\$STAGE_TMP" ]; then
+    rm -rf "\$STAGE_TMP"
+  fi
+  if [ -n "\$STAGE_DIR" ] && [ -d "\$STAGE_DIR" ]; then
+    rm -rf "\$STAGE_DIR"
   fi
 }
 trap cleanup EXIT
@@ -417,9 +429,43 @@ fi
 xattr -cr "\$SRC_APP" 2>/dev/null || true
 
 TARGET_DIR=\$(dirname "\$TARGET")
+if [ ! -w "\$TARGET_DIR" ] || { [ -e "\$TARGET" ] && [ ! -w "\$TARGET" ]; }; then
+  STAGE_TMP=\$(mktemp -d "\${TMPDIR:-/tmp}/multipad_stage.XXXXXX")
+  STAGE_APP="\$STAGE_TMP/\$(basename "\$TARGET")"
+  ditto "\$SRC_APP" "\$STAGE_APP"
+  xattr -dr com.apple.quarantine "\$STAGE_APP" 2>/dev/null || true
+  xattr -cr "\$STAGE_APP" 2>/dev/null || true
+  if osascript - "\$STAGE_APP" "\$TARGET" <<'APPLESCRIPT'
+on run argv
+  set srcApp to item 1 of argv
+  set dstApp to item 2 of argv
+  do shell script "src=" & quoted form of srcApp & "; dst=" & quoted form of dstApp & "; bak=\\"\$(dirname \\"\$dst\\")/.MultiPad_old_\$\$.app\\"; rm -rf \\"\$bak\\"; had_dst=0; if [ -e \\"\$dst\\" ]; then mv \\"\$dst\\" \\"\$bak\\" && had_dst=1 || exit 1; fi; if ditto \\"\$src\\" \\"\$dst\\"; then rm -rf \\"\$bak\\" 2>/dev/null || true; { xattr -dr com.apple.quarantine \\"\$dst\\" 2>/dev/null || true; }; else if [ \\"\$had_dst\\" -eq 1 ] && [ -e \\"\$bak\\" ]; then rm -rf \\"\$dst\\" 2>/dev/null || true; mv \\"\$bak\\" \\"\$dst\\" 2>/dev/null || true; else rm -rf \\"\$dst\\" 2>/dev/null || true; fi; exit 1; fi" with administrator privileges
+end run
+APPLESCRIPT
+  then
+    cleanup
+    open -a "\$TARGET"
+    exit 0
+  fi
+  USER_APPS="\$HOME/Applications"
+  mkdir -p "\$USER_APPS"
+  FALLBACK_TARGET="\$USER_APPS/\$(basename "\$TARGET")"
+  rm -rf "\$FALLBACK_TARGET"
+  if ditto "\$STAGE_APP" "\$FALLBACK_TARGET"; then
+    xattr -dr com.apple.quarantine "\$FALLBACK_TARGET" 2>/dev/null || true
+    cleanup
+    open -a "\$FALLBACK_TARGET"
+    exit 0
+  fi
+  open "\$PKG"
+  exit 1
+fi
+
 STAGE_DIR="\$TARGET_DIR/.MultiPad_updating.app"
 rm -rf "\$STAGE_DIR"
 ditto "\$SRC_APP" "\$STAGE_DIR"
+xattr -dr com.apple.quarantine "\$STAGE_DIR" 2>/dev/null || true
+xattr -cr "\$STAGE_DIR" 2>/dev/null || true
 
 BACKUP_DIR="\$TARGET_DIR/.MultiPad_old.app"
 rm -rf "\$BACKUP_DIR"
@@ -429,6 +475,7 @@ fi
 
 if mv "\$STAGE_DIR" "\$TARGET"; then
   rm -rf "\$BACKUP_DIR"
+  xattr -dr com.apple.quarantine "\$TARGET" 2>/dev/null || true
 else
   if [ -d "\$BACKUP_DIR" ]; then
     mv "\$BACKUP_DIR" "\$TARGET"
@@ -560,6 +607,15 @@ Start-Process -FilePath $psInstaller -ArgumentList '/SILENT', '/CLOSEAPPLICATION
 
   static String _psQuote(String value) =>
       "'${value.replaceAll("'", "''")}'";
+
+  static String _shDoubleQuote(String value) {
+    final escaped = value
+        .replaceAll(r'\', r'\\')
+        .replaceAll('"', r'\"')
+        .replaceAll(r'$', r'\$')
+        .replaceAll('`', r'\`');
+    return '"$escaped"';
+  }
 
   static Future<void> _launchWindowsUpdater(
     String zipPath, {

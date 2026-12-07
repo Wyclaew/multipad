@@ -1,7 +1,7 @@
 name: multipad
 description: "Zero-Knowledge End-to-End Encrypted Cross-Platform Notes & Password Vault"
 publish_to: "none"
-version: 1.4.1+1
+version: 1.5.0+6
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
@@ -53,3 +53,5 @@ flutter:
   uses-material-design: true
   assets:
     - assets/images/
+    - extension/
+    - extension/icons/

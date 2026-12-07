@@ -3,13 +3,31 @@
 
 (() => {
   let matchedCredentials = [];
+  let lastFetchedAt = 0;
   let overlayHost = null;
   let autofillDropdownEl = null;
   let activeTargetInput = null;
   let activeFieldSet = null;
   let selectedDropdownIndex = -1;
   let rafPositionId = null;
+  let blurTimer = null;
   let lastIdentifiedUsername = '';
+  const badgeRegistry = [];
+  let badgeWindowListenersAttached = false;
+  let badgeMousedownFocusTarget = null;
+  let badgeMousedownFocusHandled = false;
+
+  function getDeepActiveElement(target) {
+    const root = target && typeof target.getRootNode === 'function' ? target.getRootNode() : null;
+    let active = root && root.activeElement ? root.activeElement : null;
+    if (!active && typeof document !== 'undefined') {
+      active = document.activeElement || null;
+    }
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
 
   // ---------------------------------------------------------------------------
   // Feature 8: Decoupled DOM Scanners & Shadow DOM Traversal
@@ -29,109 +47,190 @@
     }
   }
 
-  function findPasswordInputs(root = document) {
-    let inputs = Array.from(
-      root.querySelectorAll('input[type="password"]:not([disabled]):not([readonly])')
-    );
-    const allEls = Array.from(root.querySelectorAll('*'));
-    for (const el of allEls) {
-      if (el.shadowRoot) {
-        inputs = inputs.concat(findPasswordInputs(el.shadowRoot));
+  function collectInputsAcrossShadowDom(root = document) {
+    const allInputs = [];
+    const visitedRoots = new Set();
+
+    function walk(node) {
+      if (!node || visitedRoots.has(node) || typeof node.querySelectorAll !== 'function') {
+        return;
+      }
+      visitedRoots.add(node);
+      const inputs = node.querySelectorAll('input');
+      for (let i = 0; i < inputs.length; i++) {
+        allInputs.push(inputs[i]);
+      }
+      const allEls = node.querySelectorAll('*');
+      for (let i = 0; i < allEls.length; i++) {
+        if (allEls[i].shadowRoot) {
+          walk(allEls[i].shadowRoot);
+        }
       }
     }
-    return inputs.filter(isVisible);
+
+    walk(root);
+    return allInputs;
   }
 
-  function findOtpInputs(root = document) {
-    const otpSelectors = [
-      'input[autocomplete="one-time-code"]',
-      'input[name*="otp" i]',
-      'input[name*="totp" i]',
-      'input[name*="2fa" i]',
-      'input[name*="two_factor" i]',
-      'input[name*="verification" i]',
-      'input[name*="security_code" i]',
-      'input[name*="auth_code" i]',
-      'input[id*="otp" i]',
-      'input[id*="totp" i]',
-      'input[id*="2fa" i]',
-      'input[id*="verification" i]',
-      'input[inputmode="numeric"][maxlength="6"]',
-      'input[inputmode="numeric"][maxlength="8"]',
-      'input[pattern*="[0-9]"][maxlength="6"]',
-    ];
+  function isSearchLikeInput(el) {
+    const name = (el.name || '').toLowerCase();
+    const id = (el.id || '').toLowerCase();
+    const role = (el.getAttribute && el.getAttribute('role') ? el.getAttribute('role') : '').toLowerCase();
+    return (
+      el.type === 'search' ||
+      role === 'searchbox' ||
+      name === 'q' ||
+      name === 'search' ||
+      name.includes('search') ||
+      id.includes('search')
+    );
+  }
 
-    let inputs = Array.from(root.querySelectorAll(otpSelectors.join(',')));
-    const allEls = Array.from(root.querySelectorAll('*'));
-    for (const el of allEls) {
-      if (el.shadowRoot) {
-        inputs = inputs.concat(findOtpInputs(el.shadowRoot));
+  function findPasswordInputs(root = document, precollected = null) {
+    const candidates = precollected || collectInputsAcrossShadowDom(root);
+    return candidates.filter((el) => {
+      if (!el || el.type !== 'password') return false;
+      if (el.disabled || el.readOnly) return false;
+      if (el.hasAttribute && (el.hasAttribute('disabled') || el.hasAttribute('readonly'))) {
+        return false;
       }
-    }
-
-    return inputs.filter((el) => {
-      if (!isVisible(el) || el.type === 'hidden' || el.type === 'password') return false;
-      const name = (el.name || '').toLowerCase();
-      const id = (el.id || '').toLowerCase();
-      if (name.includes('search') || id.includes('search')) return false;
-      return true;
+      return isVisible(el);
     });
   }
 
-  function findIdentityInputs(root = document) {
-    const prioritySelectors = [
-      'input[autocomplete="username"]',
-      'input[autocomplete="email"]',
-      'input[name="username" i]',
-      'input[name="login" i]',
-      'input[name="email" i]',
-      'input[name="identifier" i]',
-      'input[id="username" i]',
-      'input[id="login" i]',
-      'input[id="email" i]',
-      'input[id="identifierId" i]',
-      'input[type="email"]',
-      'input[autocomplete*="username" i]',
-      'input[name*="user" i]',
-      'input[id*="user" i]',
-      'input[name*="login" i]',
-      'input[id*="login" i]',
-      'input[name*="email" i]',
-      'input[id*="email" i]',
-      'input[type="tel"]',
-    ];
+  const OTP_SELECTOR = [
+    'input[autocomplete="one-time-code"]',
+    'input[name*="otp" i]',
+    'input[name*="totp" i]',
+    'input[name*="2fa" i]',
+    'input[name*="two_factor" i]',
+    'input[name*="verification" i]',
+    'input[name*="security_code" i]',
+    'input[name*="auth_code" i]',
+    'input[id*="otp" i]',
+    'input[id*="totp" i]',
+    'input[id*="2fa" i]',
+    'input[id*="verification" i]',
+    'input[inputmode="numeric"][maxlength="6"]',
+    'input[inputmode="numeric"][maxlength="8"]',
+    'input[pattern*="[0-9]"][maxlength="6"]',
+  ].join(',');
 
-    let inputs = Array.from(root.querySelectorAll(prioritySelectors.join(',')));
-    const allEls = Array.from(root.querySelectorAll('*'));
-    for (const el of allEls) {
-      if (el.shadowRoot) {
-        inputs = inputs.concat(findIdentityInputs(el.shadowRoot));
+  function matchesOtpSelector(el) {
+    if (typeof el.matches === 'function') {
+      try {
+        if (el.matches(OTP_SELECTOR)) return true;
+      } catch (_) {}
+    }
+    const ac = (el.getAttribute && el.getAttribute('autocomplete')) || '';
+    const name = (el.name || '').toLowerCase();
+    const id = (el.id || '').toLowerCase();
+    const inputMode = (el.getAttribute && el.getAttribute('inputmode')) || '';
+    const pattern = (el.getAttribute && el.getAttribute('pattern')) || '';
+    const maxLen = String(el.getAttribute && el.getAttribute('maxlength') || el.maxLength || '');
+    if (ac === 'one-time-code') return true;
+    const tokens = ['otp', 'totp', '2fa', 'two_factor', 'verification', 'security_code', 'auth_code'];
+    for (const tok of tokens) {
+      if (name.includes(tok) || id.includes(tok)) return true;
+    }
+    if (inputMode === 'numeric' && (maxLen === '6' || maxLen === '8')) return true;
+    if (pattern.includes('[0-9]') && maxLen === '6') return true;
+    return false;
+  }
+
+  function isSplitOtpDigitBox(el) {
+    if (!el || el.disabled || el.readOnly) return false;
+    if (el.type === 'hidden' || el.type === 'password' || isSearchLikeInput(el)) return false;
+    if (!isVisible(el)) return false;
+    const rawMaxLen = el.getAttribute ? el.getAttribute('maxlength') : null;
+    const maxLen = rawMaxLen !== null ? parseInt(rawMaxLen, 10) : el.maxLength;
+    if (maxLen !== 1) return false;
+    const type = (el.type || 'text').toLowerCase();
+    return type === 'text' || type === 'tel' || type === 'number';
+  }
+
+  function findOtpInputs(root = document, precollected = null) {
+    const candidates = precollected || collectInputsAcrossShadowDom(root);
+    return candidates.filter((el) => {
+      if (!isVisible(el) || el.type === 'hidden' || el.type === 'password') return false;
+      if (isSearchLikeInput(el)) return false;
+      return matchesOtpSelector(el);
+    });
+  }
+
+  function findSplitOtpGroups(candidates, excludedSet) {
+    const groupsByContainer = new Map();
+    for (const el of candidates) {
+      if (excludedSet && excludedSet.has(el)) continue;
+      if (!isSplitOtpDigitBox(el)) continue;
+      const container = el.form || (el.closest && el.closest('form')) || el.parentElement || document;
+      if (!groupsByContainer.has(container)) {
+        groupsByContainer.set(container, []);
+      }
+      groupsByContainer.get(container).push(el);
+    }
+    const validGroups = [];
+    for (const group of groupsByContainer.values()) {
+      if (group.length >= 4 && group.length <= 8) {
+        validGroups.push(group);
       }
     }
+    return validGroups;
+  }
 
-    return inputs.filter((el) => {
+  const IDENTITY_SELECTOR = [
+    'input[autocomplete="username"]',
+    'input[autocomplete="email"]',
+    'input[name="username" i]',
+    'input[name="login" i]',
+    'input[name="email" i]',
+    'input[name="identifier" i]',
+    'input[id="username" i]',
+    'input[id="login" i]',
+    'input[id="email" i]',
+    'input[id="identifierId" i]',
+    'input[type="email"]',
+    'input[autocomplete*="username" i]',
+    'input[name*="user" i]',
+    'input[id*="user" i]',
+    'input[name*="login" i]',
+    'input[id*="login" i]',
+    'input[name*="email" i]',
+    'input[id*="email" i]',
+    'input[type="tel"]',
+  ].join(',');
+
+  function matchesIdentitySelector(el) {
+    if (typeof el.matches === 'function') {
+      try {
+        if (el.matches(IDENTITY_SELECTOR)) return true;
+      } catch (_) {}
+    }
+    const ac = ((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase();
+    const name = (el.name || '').toLowerCase();
+    const id = (el.id || '').toLowerCase();
+    const type = (el.type || '').toLowerCase();
+    if (type === 'email' || type === 'tel') return true;
+    if (ac.includes('username') || ac === 'email') return true;
+    const keys = ['user', 'login', 'email', 'identifier'];
+    return keys.some((k) => name.includes(k) || id.includes(k));
+  }
+
+  function findIdentityInputs(root = document, precollected = null) {
+    const candidates = precollected || collectInputsAcrossShadowDom(root);
+    return candidates.filter((el) => {
       if (!isVisible(el) || el.type === 'hidden' || el.type === 'password') return false;
-      const name = (el.name || '').toLowerCase();
-      const id = (el.id || '').toLowerCase();
-      const role = (el.getAttribute('role') || '').toLowerCase();
-      if (
-        el.type === 'search' ||
-        role === 'searchbox' ||
-        name === 'q' ||
-        name === 'search' ||
-        id.includes('search')
-      ) {
-        return false;
-      }
-      return true;
+      if (isSearchLikeInput(el)) return false;
+      return matchesIdentitySelector(el);
     });
   }
 
   function findFormFields(options = { includeTracked: false }) {
     const includeTracked = options && options.includeTracked === true;
-    const passwordInputs = findPasswordInputs(document);
-    const otpInputs = findOtpInputs(document);
-    const identityInputs = findIdentityInputs(document);
+    const allInputs = collectInputsAcrossShadowDom(document);
+    const passwordInputs = findPasswordInputs(document, allInputs);
+    const otpInputs = findOtpInputs(document, allInputs);
+    const identityInputs = findIdentityInputs(document, allInputs);
 
     const fieldSets = [];
     const processedInputs = new Set();
@@ -143,7 +242,7 @@
       processedInputs.add(pwdInput);
 
       const rootScope = pwdInput.getRootNode ? pwdInput.getRootNode() : document;
-      const form = pwdInput.form || pwdInput.closest('form');
+      const form = pwdInput.form || (pwdInput.closest && pwdInput.closest('form')) || null;
       let usernameInput = null;
 
       if (form) {
@@ -153,7 +252,11 @@
             form.querySelectorAll('input[type="text"], input[type="tel"], input:not([type])')
           );
           usernameInput = generalCandidates.find(
-            (c) => c !== pwdInput && isVisible(c) && !processedInputs.has(c)
+            (c) =>
+              c !== pwdInput &&
+              isVisible(c) &&
+              !processedInputs.has(c) &&
+              !isSearchLikeInput(c)
           );
         }
       }
@@ -175,42 +278,69 @@
         usernameInput: usernameInput || null,
         pwdInput: pwdInput,
         otpInput: null,
+        otpInputs: null,
         primaryInput: pwdInput,
       });
     }
 
-    // 2. Process standalone OTP / 2FA inputs
+    // 2. Process split-digit OTP input groups (maxlength="1" x 4..8)
+    const splitOtpGroups = findSplitOtpGroups(allInputs, processedInputs);
+    for (const group of splitOtpGroups) {
+      const lead = group[0];
+      if (!includeTracked && lead.dataset.multipadTracked) {
+        group.forEach((box) => processedInputs.add(box));
+        continue;
+      }
+      group.forEach((box) => {
+        box.dataset.multipadTracked = 'true';
+        processedInputs.add(box);
+      });
+      const form = lead.form || (lead.closest && lead.closest('form')) || null;
+      fieldSets.push({
+        form,
+        type: 'otp_only',
+        usernameInput: null,
+        pwdInput: null,
+        otpInput: lead,
+        otpInputs: group,
+        primaryInput: lead,
+      });
+    }
+
+    // 3. Process standalone OTP / 2FA inputs
     for (const otpInput of otpInputs) {
       if (processedInputs.has(otpInput)) continue;
       if (!includeTracked && otpInput.dataset.multipadTracked) continue;
       otpInput.dataset.multipadTracked = 'true';
       processedInputs.add(otpInput);
 
-      const form = otpInput.form || otpInput.closest('form');
+      const form = otpInput.form || (otpInput.closest && otpInput.closest('form')) || null;
       fieldSets.push({
         form,
         type: 'otp_only',
         usernameInput: null,
         pwdInput: null,
         otpInput: otpInput,
+        otpInputs: [otpInput],
         primaryInput: otpInput,
       });
     }
 
-    // 3. Process standalone identity inputs (Step 1 of multi-step login)
+    // 4. Process standalone identity inputs (Step 1 of multi-step login)
     for (const idInput of identityInputs) {
       if (processedInputs.has(idInput)) continue;
       if (!includeTracked && idInput.dataset.multipadTracked) continue;
       idInput.dataset.multipadTracked = 'true';
       processedInputs.add(idInput);
 
-      const form = idInput.form || idInput.closest('form');
+      const form = idInput.form || (idInput.closest && idInput.closest('form')) || null;
       fieldSets.push({
         form,
         type: 'identity_only',
         usernameInput: idInput,
         pwdInput: null,
         otpInput: null,
+        otpInputs: null,
         primaryInput: idInput,
       });
     }
@@ -396,12 +526,17 @@
         <div class="content">
           <div class="title">MultiPad 2FA</div>
           <div class="code-row">
-            <span class="code">${formattedCode}</span>
+            <span class="code"></span>
             <span class="badge">Copied to clipboard</span>
           </div>
         </div>
       </div>
     `;
+
+    const codeEl = shadow.querySelector('.code');
+    if (codeEl) {
+      codeEl.textContent = formattedCode;
+    }
 
     document.body.appendChild(toastHost);
     setTimeout(() => {
@@ -415,11 +550,13 @@
     let usernameInput = null;
     let pwdInput = null;
     let otpInput = null;
+    let otpInputs = null;
 
     if (fieldSetOrTarget && fieldSetOrTarget.primaryInput) {
       usernameInput = fieldSetOrTarget.usernameInput;
       pwdInput = fieldSetOrTarget.pwdInput;
       otpInput = fieldSetOrTarget.otpInput;
+      otpInputs = fieldSetOrTarget.otpInputs;
     } else if (fieldSetOrTarget) {
       usernameInput = fieldSetOrTarget;
     }
@@ -435,9 +572,19 @@
       injectFieldValue(pwdInput, credential.password);
     }
 
-    // Autofill OTP if an OTP field is identified
-    if (otpInput && credential.totp) {
-      injectFieldValue(otpInput, credential.totp);
+    // Autofill OTP (split-digit boxes or single input)
+    if (credential.totp) {
+      const totpStr = String(credential.totp);
+      if (Array.isArray(otpInputs) && otpInputs.length > 1) {
+        const digits = totpStr.replace(/\s+/g, '').split('');
+        otpInputs.forEach((box, idx) => {
+          if (idx < digits.length) {
+            injectFieldValue(box, digits[idx]);
+          }
+        });
+      } else if (otpInput) {
+        injectFieldValue(otpInput, totpStr);
+      }
     }
 
     // Copy live TOTP to clipboard and display toast notification
@@ -452,6 +599,68 @@
   // ---------------------------------------------------------------------------
   // Feature 9: In-Field Shield Badge & Floating Fixed-Position Dropdown
   // ---------------------------------------------------------------------------
+
+  function positionBadgeEntry(entry) {
+    const { input, badgeHost } = entry;
+    if (!input || !input.isConnected) {
+      if (badgeHost && badgeHost.parentNode) {
+        badgeHost.parentNode.removeChild(badgeHost);
+      }
+      return false;
+    }
+    if (!isVisible(input)) {
+      badgeHost.style.display = 'none';
+      return true;
+    }
+    const rect = input.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) {
+      badgeHost.style.display = 'none';
+      return true;
+    }
+    const innerW = window.innerWidth || 1024;
+    const innerH = window.innerHeight || 768;
+    if (
+      rect.bottom < 0 ||
+      rect.top > innerH ||
+      rect.right < 0 ||
+      rect.left > innerW
+    ) {
+      badgeHost.style.display = 'none';
+      return true;
+    }
+    badgeHost.style.display = 'flex';
+    badgeHost.style.top = `${rect.top + (rect.height - 22) / 2}px`;
+    badgeHost.style.left = `${rect.right - 26}px`;
+    return true;
+  }
+
+  function pruneDisconnectedBadges() {
+    for (let i = badgeRegistry.length - 1; i >= 0; i--) {
+      const entry = badgeRegistry[i];
+      if (!entry.input || !entry.input.isConnected) {
+        if (entry.badgeHost && entry.badgeHost.parentNode) {
+          entry.badgeHost.parentNode.removeChild(entry.badgeHost);
+        }
+        badgeRegistry.splice(i, 1);
+      }
+    }
+  }
+
+  function repositionAllBadges() {
+    for (let i = badgeRegistry.length - 1; i >= 0; i--) {
+      const alive = positionBadgeEntry(badgeRegistry[i]);
+      if (!alive) {
+        badgeRegistry.splice(i, 1);
+      }
+    }
+  }
+
+  function ensureBadgeWindowListeners() {
+    if (badgeWindowListenersAttached || typeof window === 'undefined') return;
+    badgeWindowListenersAttached = true;
+    window.addEventListener('scroll', repositionAllBadges, { capture: true, passive: true });
+    window.addEventListener('resize', repositionAllBadges, { passive: true });
+  }
 
   function attachFieldBadge(input, fieldSet) {
     if (input.dataset.multipadBadgeAttached) return;
@@ -503,33 +712,38 @@
       </div>
     `;
 
-    function updateBadgePos() {
-      if (!input.isConnected || !isVisible(input)) {
-        badgeHost.style.display = 'none';
-        return;
-      }
-      const rect = input.getBoundingClientRect();
-      badgeHost.style.display = 'flex';
-      badgeHost.style.top = `${rect.top + (rect.height - 22) / 2}px`;
-      badgeHost.style.left = `${rect.right - 26}px`;
-    }
-
+    const entry = { input, badgeHost, fieldSet };
     badgeHost.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      input.focus();
-      if (overlayHost) {
+      const wasOpenForInput = Boolean(overlayHost && activeTargetInput === input);
+      if (wasOpenForInput) {
         hideSuggestions();
-      } else {
-        showSuggestions(input, fieldSet);
+        return;
+      }
+      const wasFocused = getDeepActiveElement(input) === input;
+      badgeMousedownFocusTarget = input;
+      badgeMousedownFocusHandled = false;
+      try {
+        input.focus();
+      } finally {
+        badgeMousedownFocusTarget = null;
+      }
+      const focusDidRun = badgeMousedownFocusHandled;
+      badgeMousedownFocusHandled = false;
+      if (
+        !focusDidRun &&
+        !(overlayHost && activeTargetInput === input) &&
+        (wasFocused || getDeepActiveElement(input) !== input)
+      ) {
+        openOrRefreshSuggestions(input, fieldSet);
       }
     });
 
     document.body.appendChild(badgeHost);
-    updateBadgePos();
-
-    window.addEventListener('scroll', updateBadgePos, { capture: true, passive: true });
-    window.addEventListener('resize', updateBadgePos, { passive: true });
+    badgeRegistry.push(entry);
+    positionBadgeEntry(entry);
+    ensureBadgeWindowListeners();
   }
 
   function updateDropdownPosition() {
@@ -626,6 +840,10 @@
   }
 
   function showSuggestions(targetInput, fieldSet) {
+    if (blurTimer) {
+      clearTimeout(blurTimer);
+      blurTimer = null;
+    }
     hideSuggestions();
     if (matchedCredentials.length === 0) return;
 
@@ -661,7 +879,9 @@
     const header = document.createElement('div');
     header.style.cssText =
       'padding: 8px 12px; background: #0F172A; font-weight: 600; font-size: 11px; color: #818CF8; border-bottom: 1px solid #334155; display: flex; align-items: center; justify-content: space-between;';
-    header.innerHTML = `<span>🛡️ MultiPad Logins</span><span style="font-size: 10px; color: #94A3B8;">${matchedCredentials.length} found</span>`;
+    header.innerHTML = '<span>🛡️ MultiPad Logins</span><span class="multipad-count" style="font-size: 10px; color: #94A3B8;"></span>';
+    const countSpan = header.querySelector('.multipad-count');
+    if (countSpan) countSpan.textContent = `${matchedCredentials.length} found`;
     autofillDropdownEl.appendChild(header);
 
     const credentialItems = [];
@@ -745,18 +965,43 @@
   }
 
   function fetchCredentials(onSuccess) {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+      return;
+    }
     chrome.runtime.sendMessage(
       { action: 'QUERY_CREDENTIALS', url: window.location.href },
       (response) => {
         if (chrome.runtime.lastError || !response || !response.success) {
           return;
         }
+        lastFetchedAt = Date.now();
         matchedCredentials = response.matches || [];
         if (onSuccess) {
           onSuccess(matchedCredentials);
         }
       }
     );
+  }
+
+  function openOrRefreshSuggestions(input, fieldSet) {
+    const isStale =
+      matchedCredentials.length === 0 || Date.now() - lastFetchedAt > 10000;
+    if (matchedCredentials.length > 0) {
+      showSuggestions(input, fieldSet);
+      if (isStale) {
+        fetchCredentials((creds) => {
+          if (creds && creds.length > 0 && activeTargetInput === input && overlayHost) {
+            showSuggestions(input, fieldSet);
+          }
+        });
+      }
+    } else {
+      fetchCredentials((creds) => {
+        if (creds && creds.length > 0) {
+          showSuggestions(input, fieldSet);
+        }
+      });
+    }
   }
 
   function setupFormListeners(fieldSet) {
@@ -769,18 +1014,24 @@
 
     const handleFocus = (input) => {
       input.addEventListener('focus', () => {
-        if (matchedCredentials.length > 0) {
-          showSuggestions(input, fieldSet);
-        } else {
-          fetchCredentials((creds) => {
-            if (creds && creds.length > 0) {
-              showSuggestions(input, fieldSet);
-            }
-          });
+        if (blurTimer) {
+          clearTimeout(blurTimer);
+          blurTimer = null;
         }
+        if (badgeMousedownFocusTarget === input) {
+          badgeMousedownFocusHandled = true;
+        }
+        openOrRefreshSuggestions(input, fieldSet);
       });
       input.addEventListener('blur', () => {
-        setTimeout(hideSuggestions, 200);
+        const blurredInput = input;
+        if (blurTimer) clearTimeout(blurTimer);
+        blurTimer = setTimeout(() => {
+          blurTimer = null;
+          if (activeTargetInput === blurredInput) {
+            hideSuggestions();
+          }
+        }, 200);
       });
     };
 
@@ -824,7 +1075,11 @@
     }
 
     const submitBtns = form
-      ? Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"]'))
+      ? Array.from(
+          form.querySelectorAll(
+            'button[type="submit"], button:not([type]), input[type="submit"]'
+          )
+        )
       : [];
     for (const btn of submitBtns) {
       btn.addEventListener('click', () => {
@@ -854,66 +1109,127 @@
     }
   }
 
-  // Handle messages from extension popup
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (msg.action === 'AUTOFILL_CREDENTIAL' && msg.credential) {
-      const fieldSets = findFormFields({ includeTracked: true });
-      if (fieldSets.length > 0) {
-        applyAutofill(fieldSets[0], msg.credential);
-        sendResponse({ success: true });
-      } else {
-        sendResponse({ success: false, error: 'No login fields found on page' });
-      }
-    } else if (msg.action === 'FILL_GENERATED_PASSWORD' && msg.password) {
-      const active = document.activeElement;
-      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
-        injectFieldValue(active, msg.password);
-        sendResponse({ success: true });
-      } else {
-        const passwordInputs = findPasswordInputs(document);
-        if (passwordInputs.length > 0) {
-          injectFieldValue(passwordInputs[0], msg.password);
-          sendResponse({ success: true });
-        } else {
-          const identityInputs = findIdentityInputs(document);
-          if (identityInputs.length > 0) {
-            injectFieldValue(identityInputs[0], msg.password);
-            sendResponse({ success: true });
-          } else {
-            sendResponse({ success: false, error: 'No suitable input field found to fill password' });
+  function isMultiPadNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    return (
+      node.id === 'multipad-autofill-host' ||
+      node.id === 'multipad-toast-host' ||
+      (node.classList && node.classList.contains('multipad-field-badge-host'))
+    );
+  }
+
+  function isSelfMutationOnly(mutations) {
+    if (!Array.isArray(mutations) || mutations.length === 0) return false;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (isMultiPadNode(m.target)) continue;
+      let allOurs = true;
+      if (m.addedNodes) {
+        for (let j = 0; j < m.addedNodes.length; j++) {
+          if (!isMultiPadNode(m.addedNodes[j])) {
+            allOurs = false;
+            break;
           }
         }
       }
+      if (allOurs && m.removedNodes) {
+        for (let j = 0; j < m.removedNodes.length; j++) {
+          if (!isMultiPadNode(m.removedNodes[j])) {
+            allOurs = false;
+            break;
+          }
+        }
+      }
+      if (!allOurs) return false;
     }
     return true;
-  });
-
-  // Run on page load
-  init();
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
   }
 
-  // Observe dynamically loaded SPAs
-  const observer = new MutationObserver(() => {
-    const fieldSets = findFormFields();
-    if (fieldSets.length > 0) {
-      for (const fieldSet of fieldSets) {
-        setupFormListeners(fieldSet);
+  // Handle messages from extension popup
+  if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (msg.action === 'AUTOFILL_CREDENTIAL' && msg.credential) {
+        const fieldSets = findFormFields({ includeTracked: true });
+        if (fieldSets.length > 0) {
+          applyAutofill(fieldSets[0], msg.credential);
+          sendResponse({ success: true });
+        } else {
+          sendResponse({ success: false, error: 'No login fields found on page' });
+        }
+      } else if (msg.action === 'FILL_GENERATED_PASSWORD' && msg.password) {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
+          injectFieldValue(active, msg.password);
+          sendResponse({ success: true });
+        } else {
+          const passwordInputs = findPasswordInputs(document);
+          if (passwordInputs.length > 0) {
+            injectFieldValue(passwordInputs[0], msg.password);
+            sendResponse({ success: true });
+          } else {
+            const identityInputs = findIdentityInputs(document);
+            if (identityInputs.length > 0) {
+              injectFieldValue(identityInputs[0], msg.password);
+              sendResponse({ success: true });
+            } else {
+              sendResponse({ success: false, error: 'No suitable input field found to fill password' });
+            }
+          }
+        }
       }
-      if (matchedCredentials.length === 0) {
-        fetchCredentials();
-      }
-    }
-  });
+      return true;
+    });
+  }
 
-  if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
-  } else {
-    document.addEventListener('DOMContentLoaded', () => {
+  if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+    // Run on page load
+    init();
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    }
+
+    // Observe dynamically loaded SPAs (microtask-fast, skipping self-mutations)
+    if (typeof MutationObserver !== 'undefined') {
+      const observer = new MutationObserver((mutations) => {
+        if (isSelfMutationOnly(mutations)) return;
+        pruneDisconnectedBadges();
+        const fieldSets = findFormFields();
+        if (fieldSets.length > 0) {
+          for (const fieldSet of fieldSets) {
+            setupFormListeners(fieldSet);
+          }
+          if (matchedCredentials.length === 0) {
+            fetchCredentials();
+          }
+        }
+      });
+
       if (document.body) {
         observer.observe(document.body, { childList: true, subtree: true });
+      } else {
+        document.addEventListener('DOMContentLoaded', () => {
+          if (document.body) {
+            observer.observe(document.body, { childList: true, subtree: true });
+          }
+        });
       }
-    });
+    }
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      isVisible,
+      collectInputsAcrossShadowDom,
+      findPasswordInputs,
+      findOtpInputs,
+      findIdentityInputs,
+      findFormFields,
+      injectFieldValue,
+      applyAutofill,
+      showTotpToast,
+      pruneDisconnectedBadges,
+      isSelfMutationOnly,
+      getBadgeCount: () => badgeRegistry.length,
+    };
   }
 })();

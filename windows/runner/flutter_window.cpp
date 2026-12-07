@@ -60,6 +60,7 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   SetupNativeMethodChannel();
+  last_is_maximized_ = (::IsZoomed(GetHandle()) != FALSE);
   SyncDesktopShell(tray_enabled_, hotkey_enabled_);
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -400,6 +401,24 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         ShowTrayContextMenu(hwnd);
       }
       return 0;
+    }
+
+    case WM_SIZE: {
+      if (wparam != SIZE_MINIMIZED && method_channel_) {
+        const bool is_maximized =
+            (wparam == SIZE_MAXIMIZED) || (::IsZoomed(hwnd) != FALSE);
+        if (!last_is_maximized_.has_value() ||
+            *last_is_maximized_ != is_maximized) {
+          last_is_maximized_ = is_maximized;
+          flutter::EncodableMap args;
+          args[flutter::EncodableValue("isMaximized")] =
+              flutter::EncodableValue(is_maximized);
+          method_channel_->InvokeMethod(
+              "onWindowMaximizedChanged",
+              std::make_unique<flutter::EncodableValue>(args));
+        }
+      }
+      break;
     }
 
     case WM_FONTCHANGE:

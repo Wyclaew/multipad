@@ -33,6 +33,11 @@ class SettingsProvider extends ChangeNotifier {
   bool _globalHotkeyEnabled = true;
   bool _autofillEnabled = false;
   int _globalExpiryDays = 0;
+  bool _autoCheckUpdates = true;
+  DateTime? _lastUpdateCheckAt;
+  bool _desktopWindowMaximized = false;
+  double? _desktopWindowWidth;
+  double? _desktopWindowHeight;
 
   bool _loaded = false;
 
@@ -48,6 +53,11 @@ class SettingsProvider extends ChangeNotifier {
   bool get globalHotkeyEnabled => _globalHotkeyEnabled;
   bool get autofillEnabled => _autofillEnabled;
   int get globalExpiryDays => _globalExpiryDays;
+  bool get autoCheckUpdates => _autoCheckUpdates;
+  DateTime? get lastUpdateCheckAt => _lastUpdateCheckAt;
+  bool get desktopWindowMaximized => _desktopWindowMaximized;
+  double? get desktopWindowWidth => _desktopWindowWidth;
+  double? get desktopWindowHeight => _desktopWindowHeight;
   bool get isLoaded => _loaded;
 
   ThemeMode get themeMode {
@@ -98,6 +108,15 @@ class SettingsProvider extends ChangeNotifier {
     _autofillEnabled = prefs.getBool(AppConstants.keyAutofillEnabled) ?? false;
     _globalExpiryDays =
         prefs.getInt(AppConstants.keyGlobalPasswordExpiryDays) ?? 0;
+    _autoCheckUpdates =
+        prefs.getBool(AppConstants.keyAutoCheckUpdates) ?? true;
+    final lastCheckIso = prefs.getString(AppConstants.keyLastUpdateCheckIso);
+    _lastUpdateCheckAt =
+        lastCheckIso != null ? DateTime.tryParse(lastCheckIso) : null;
+    _desktopWindowMaximized =
+        prefs.getBool(AppConstants.keyDesktopWindowMaximized) ?? false;
+    _desktopWindowWidth = prefs.getDouble(AppConstants.keyDesktopWindowWidth);
+    _desktopWindowHeight = prefs.getDouble(AppConstants.keyDesktopWindowHeight);
 
     ClipboardService.setDefaultTimeoutSeconds(_clipboardTimeoutSeconds);
     await NativeBridgeService.setFlagSecure(_flagSecureEnabled);
@@ -205,5 +224,54 @@ class SettingsProvider extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(AppConstants.keyGlobalPasswordExpiryDays, days);
     notifyListeners();
+  }
+
+  Future<void> setAutoCheckUpdates(bool enabled) async {
+    _autoCheckUpdates = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppConstants.keyAutoCheckUpdates, enabled);
+    notifyListeners();
+  }
+
+  bool shouldRunStartupUpdateCheck({
+    DateTime? now,
+    Duration minInterval = const Duration(hours: 12),
+  }) {
+    if (!_autoCheckUpdates) return false;
+    final last = _lastUpdateCheckAt;
+    if (last == null) return true;
+    final current = (now ?? DateTime.now().toUtc()).toUtc();
+    return current.difference(last.toUtc()) >= minInterval;
+  }
+
+  Future<void> recordUpdateCheck([DateTime? now]) async {
+    final ts = (now ?? DateTime.now().toUtc()).toUtc();
+    _lastUpdateCheckAt = ts;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      AppConstants.keyLastUpdateCheckIso,
+      ts.toIso8601String(),
+    );
+    notifyListeners();
+  }
+
+  Future<void> setDesktopWindowMaximized(bool maximized) async {
+    if (_desktopWindowMaximized == maximized) return;
+    _desktopWindowMaximized = maximized;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppConstants.keyDesktopWindowMaximized, maximized);
+    notifyListeners();
+  }
+
+  Future<void> setDesktopWindowSize(double width, double height) async {
+    if (width <= 0 || height <= 0) return;
+    if (_desktopWindowWidth == width && _desktopWindowHeight == height) {
+      return;
+    }
+    _desktopWindowWidth = width;
+    _desktopWindowHeight = height;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(AppConstants.keyDesktopWindowWidth, width);
+    await prefs.setDouble(AppConstants.keyDesktopWindowHeight, height);
   }
 }

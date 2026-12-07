@@ -73,6 +73,7 @@ class VaultProvider with ChangeNotifier {
   final Set<String> _selectedItemIds = <String>{};
 
   RealtimeChannel? _subscription;
+  RealtimeChannel? _attachmentSubscription;
   bool _isOnlineSyncActive = false;
 
   VaultProvider({
@@ -214,6 +215,8 @@ class VaultProvider with ChangeNotifier {
       if (_isDuressMode) {
         _subscription?.unsubscribe();
         _subscription = null;
+        _attachmentSubscription?.unsubscribe();
+        _attachmentSubscription = null;
         _isOnlineSyncActive = false;
         NativeBridgeService.clearAutofillIndex();
       } else {
@@ -274,6 +277,8 @@ class VaultProvider with ChangeNotifier {
     _isOnlineSyncActive = false;
     _subscription?.unsubscribe();
     _subscription = null;
+    _attachmentSubscription?.unsubscribe();
+    _attachmentSubscription = null;
     invalidateAuditReport();
 
     // Clear decoded image memory buffers
@@ -763,6 +768,7 @@ class VaultProvider with ChangeNotifier {
           _sortItems(updatedLoaded);
           _items = updatedLoaded;
           _conflicts = detectedConflicts;
+          await _syncAttachmentsWithCloud();
           await syncAutofillIndex(_autofillEnabled);
           notifyListeners();
         } catch (syncErr) {
@@ -782,6 +788,92 @@ class VaultProvider with ChangeNotifier {
         _reloadRequested = false;
         Future.microtask(loadVault);
       }
+    }
+  }
+
+  Future<void> _syncAttachmentsWithCloud() async {
+    if (!SupabaseService.isInitialized ||
+        SupabaseService.currentUser == null ||
+        _isDuressMode) {
+      return;
+    }
+    try {
+      final localRows =
+          await OfflineStorageService.loadAllAttachments(includeDeleted: true);
+      final remoteRows = await _supabaseService.fetchVaultAttachments();
+
+      final localById = <String, Map<String, dynamic>>{};
+      for (final row in localRows) {
+        final id = row['id']?.toString() ?? '';
+        if (id.isNotEmpty) localById[id] = row;
+      }
+      final remoteById = <String, Map<String, dynamic>>{};
+      for (final row in remoteRows) {
+        final id = row['id']?.toString() ?? '';
+        if (id.isNotEmpty) remoteById[id] = row;
+      }
+
+      final allIds = {...localById.keys, ...remoteById.keys};
+      for (final id in allIds) {
+        final local = localById[id];
+        final remote = remoteById[id];
+
+        if (local != null && remote == null) {
+          final isDirty = local['dirty'] == true || local['dirty'] == 1;
+          final isDeleted =
+              local['is_deleted'] == true || local['is_deleted'] == 1;
+          if (isDeleted) {
+            await OfflineStorageService.deleteAttachment(id);
+          } else if (isDirty) {
+            await _supabaseService.upsertVaultAttachment(local);
+            await OfflineStorageService.markAttachmentSynced(id);
+          } else {
+            await OfflineStorageService.deleteAttachment(id);
+          }
+        } else if (local == null && remote != null) {
+          final remoteDeleted =
+              remote['is_deleted'] == true || remote['is_deleted'] == 1;
+          if (!remoteDeleted) {
+            await OfflineStorageService.upsertAttachment(remote, dirty: false);
+          }
+        } else if (local != null && remote != null) {
+          final localDirty = local['dirty'] == true || local['dirty'] == 1;
+          final localDeleted =
+              local['is_deleted'] == true || local['is_deleted'] == 1;
+          final remoteDeleted =
+              remote['is_deleted'] == true || remote['is_deleted'] == 1;
+
+          if (localDirty) {
+            if (localDeleted) {
+              await _supabaseService.deleteVaultAttachment(id);
+              await OfflineStorageService.deleteAttachment(id);
+            } else {
+              await _supabaseService.upsertVaultAttachment(local);
+              await OfflineStorageService.markAttachmentSynced(id);
+            }
+          } else if (remoteDeleted) {
+            await OfflineStorageService.deleteAttachment(id);
+          } else {
+            final localUpdated = DateTime.tryParse(
+                  local['updated_at']?.toString() ?? '',
+                ) ??
+                DateTime.fromMillisecondsSinceEpoch(0);
+            final remoteUpdated = DateTime.tryParse(
+                  remote['updated_at']?.toString() ?? '',
+                ) ??
+                DateTime.fromMillisecondsSinceEpoch(0);
+            if (remoteUpdated.isAfter(localUpdated) ||
+                local['ciphertext'] != remote['ciphertext']) {
+              await OfflineStorageService.upsertAttachment(
+                remote,
+                dirty: false,
+              );
+            }
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('Attachment cloud sync warning: $e');
     }
   }
 
@@ -966,6 +1058,7 @@ class VaultProvider with ChangeNotifier {
 
   void _subscribeToRealtime() {
     _subscription?.unsubscribe();
+    _attachmentSubscription?.unsubscribe();
     if (!SupabaseService.isInitialized ||
         SupabaseService.currentUser == null ||
         _isDuressMode) {
@@ -1029,6 +1122,23 @@ class VaultProvider with ChangeNotifier {
           }
         }
       }
+    });
+
+    _attachmentSubscription =
+        _supabaseService.subscribeToVaultAttachmentChanges((payload) async {
+      if (!_isActive || _masterKey == null || _isDuressMode) return;
+      final record = payload.newRecord;
+      if (record.isEmpty || record['id'] == null) return;
+
+      final id = record['id'].toString();
+      final isDeleted =
+          record['is_deleted'] == true || record['is_deleted'] == 1;
+      if (isDeleted) {
+        await OfflineStorageService.deleteAttachment(id);
+      } else {
+        await OfflineStorageService.upsertAttachment(record, dirty: false);
+      }
+      notifyListeners();
     });
   }
 
@@ -1382,9 +1492,10 @@ class VaultProvider with ChangeNotifier {
     final encrypted = await _cryptoService.encryptBytes(bytes, _masterKey!);
     final digest = CryptoService.sha256HexBytes(bytes);
     final now = DateTime.now().toUtc();
-
-    await OfflineStorageService.upsertAttachment({
+    final row = {
       'id': attachmentId,
+      if (SupabaseService.currentUser?.id != null)
+        'user_id': SupabaseService.currentUser!.id,
       'item_id': itemId,
       'file_name': fileName,
       'mime_type': mimeType,
@@ -1393,8 +1504,24 @@ class VaultProvider with ChangeNotifier {
       'ciphertext': encrypted.ciphertext,
       'iv': encrypted.iv,
       'mac': encrypted.mac,
+      'is_deleted': false,
+      'dirty': true,
       'created_at': now.toIso8601String(),
-    });
+      'updated_at': now.toIso8601String(),
+    };
+
+    await OfflineStorageService.upsertAttachment(row, dirty: true);
+
+    if (!_isDuressMode &&
+        SupabaseService.isInitialized &&
+        SupabaseService.currentUser != null) {
+      try {
+        await _supabaseService.upsertVaultAttachment(row);
+        await OfflineStorageService.markAttachmentSynced(attachmentId);
+      } catch (e) {
+        debugPrint('Attachment cloud push deferred cleanly ($attachmentId): $e');
+      }
+    }
 
     return VaultAttachmentMeta(
       id: attachmentId,
@@ -1408,7 +1535,24 @@ class VaultProvider with ChangeNotifier {
 
   Future<Uint8List?> loadDecryptedAttachment(String attachmentId) async {
     if (_masterKey == null) return null;
-    final row = await OfflineStorageService.loadAttachmentById(attachmentId);
+    var row = await OfflineStorageService.loadAttachmentById(attachmentId);
+    if (row == null &&
+        !_isDuressMode &&
+        SupabaseService.isInitialized &&
+        SupabaseService.currentUser != null) {
+      try {
+        final remoteRow =
+            await _supabaseService.fetchVaultAttachmentById(attachmentId);
+        if (remoteRow != null &&
+            remoteRow['is_deleted'] != true &&
+            remoteRow['is_deleted'] != 1) {
+          await OfflineStorageService.upsertAttachment(remoteRow, dirty: false);
+          row = remoteRow;
+        }
+      } catch (e) {
+        debugPrint('Remote attachment fetch failed ($attachmentId): $e');
+      }
+    }
     if (row == null) return null;
     try {
       return await _cryptoService.decryptBytes(
@@ -1424,16 +1568,40 @@ class VaultProvider with ChangeNotifier {
   }
 
   Future<void> deleteEncryptedAttachment(String attachmentId) async {
-    await OfflineStorageService.deleteAttachment(attachmentId);
+    if (!_isDuressMode &&
+        SupabaseService.isInitialized &&
+        SupabaseService.currentUser != null) {
+      try {
+        await _supabaseService.deleteVaultAttachment(attachmentId);
+        await OfflineStorageService.deleteAttachment(attachmentId);
+        return;
+      } catch (e) {
+        debugPrint('Attachment cloud delete deferred ($attachmentId): $e');
+        await OfflineStorageService.markAttachmentDeletedLocally(attachmentId);
+        return;
+      }
+    }
+    await OfflineStorageService.markAttachmentDeletedLocally(attachmentId);
   }
 
-  /// Re-encrypts ALL vault items + encrypted attachments when master password / KDF changes.
+  /// Re-encrypts ALL vault items + encrypted attachments atomically when master password / KDF changes.
+  /// Decrypts and re-encrypts all items & attachments in memory first; throws [Exception] on any MAC
+  /// or decryption failure before any SQLite or Supabase mutation occurs.
   Future<void> reEncryptAllWithNewKey(List<int> newMasterKey) async {
     if (_isDuressMode) {
       throw Exception('Mevcut modda şifre değiştirilemez.');
     }
     final oldKey = _masterKey;
-    final List<Map<String, dynamic>> updatedStorageRows = [];
+    if (oldKey == null) {
+      throw Exception('Kasa kilidi açık değil.');
+    }
+    if (newMasterKey.length != AppConstants.keyLength) {
+      throw Exception('Geçersiz yeni şifreleme anahtarı.');
+    }
+
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final List<Map<String, dynamic>> stagedItemRows = [];
+    final List<Map<String, dynamic>> stagedAttachmentRows = [];
 
     for (final item in _items) {
       final plainJson = item.toPlainJson();
@@ -1448,51 +1616,104 @@ class VaultProvider with ChangeNotifier {
       );
       storageMap['dirty'] = true;
       storageMap['base_hash'] = updatedItem.computeContentHash();
-      updatedStorageRows.add(storageMap);
+      stagedItemRows.add(storageMap);
+    }
 
-      if (SupabaseService.isInitialized && SupabaseService.currentUser != null) {
-        try {
-          await _supabaseService.upsertVaultItem(storageMap);
-          storageMap['dirty'] = false;
-        } catch (e) {
-          debugPrint('Re-encrypt cloud push warning for ${item.id}: $e');
-        }
+    // Preserve offline deletion tombstones (is_deleted = 1) across key rotation
+    final stagedItemIds =
+        stagedItemRows.map((m) => m['id']?.toString()).toSet();
+    final existingLocalRows = await OfflineStorageService.loadLocalItems();
+    for (final row in existingLocalRows) {
+      final isDeleted = row['is_deleted'] == true || row['is_deleted'] == 1;
+      final id = row['id']?.toString() ?? '';
+      if (isDeleted && id.isNotEmpty && !stagedItemIds.contains(id)) {
+        stagedItemRows.add({
+          'id': id,
+          if (row['user_id'] != null) 'user_id': row['user_id'],
+          'item_type': row['item_type']?.toString() ?? 'deleted',
+          'encrypted_payload': '',
+          'iv': '',
+          'mac': '',
+          'is_deleted': true,
+          'client_updated_at': row['client_updated_at']?.toString() ?? nowIso,
+          'dirty': row['dirty'] == true || row['dirty'] == 1,
+          'base_hash': row['base_hash'],
+        });
       }
     }
 
-    // Also re-encrypt local AES-GCM file attachments so they remain decryptable!
-    if (oldKey != null) {
-      for (final item in _items) {
-        final attRows = await OfflineStorageService.loadAttachmentsForItem(item.id);
-        for (final row in attRows) {
-          try {
-            final plainBytes = await _cryptoService.decryptBytes(
-              ciphertextBase64: row['ciphertext'] as String,
-              ivBase64: row['iv'] as String,
-              macBase64: row['mac'] as String,
-              masterKey: oldKey,
-            );
-            final reEnc = await _cryptoService.encryptBytes(
-              plainBytes,
-              newMasterKey,
-            );
-            await OfflineStorageService.upsertAttachment({
-              ...row,
-              'ciphertext': reEnc.ciphertext,
-              'iv': reEnc.iv,
-              'mac': reEnc.mac,
-            });
-          } catch (e) {
-            debugPrint('Attachment re-encrypt skipped (${row['id']}): $e');
-          }
-        }
+    final allAttachments = await OfflineStorageService.loadAllAttachments();
+    for (final row in allAttachments) {
+      final Uint8List plainBytes;
+      try {
+        plainBytes = await _cryptoService.decryptBytes(
+          ciphertextBase64: row['ciphertext'] as String,
+          ivBase64: row['iv'] as String,
+          macBase64: row['mac'] as String,
+          masterKey: oldKey,
+        );
+      } catch (e) {
+        throw Exception(
+          'Attachment re-encryption failed (${row['id']}): $e',
+        );
       }
+      final reEnc = await _cryptoService.encryptBytes(
+        plainBytes,
+        newMasterKey,
+      );
+      stagedAttachmentRows.add({
+        ...row,
+        'ciphertext': reEnc.ciphertext,
+        'iv': reEnc.iv,
+        'mac': reEnc.mac,
+        'dirty': true,
+        'is_deleted': false,
+        'updated_at': nowIso,
+      });
     }
 
-    await OfflineStorageService.saveAllItems(updatedStorageRows);
+    await OfflineStorageService.applyAtomicRekey(
+      items: stagedItemRows,
+      attachments: stagedAttachmentRows,
+    );
+
     CryptoService.wipe(_masterKey);
     _masterKey = List<int>.from(newMasterKey);
     notifyListeners();
+
+    if (SupabaseService.isInitialized && SupabaseService.currentUser != null) {
+      for (final storageMap in stagedItemRows) {
+        final itemId = storageMap['id'] as String;
+        final isDeleted =
+            storageMap['is_deleted'] == true || storageMap['is_deleted'] == 1;
+        try {
+          if (isDeleted) {
+            await _supabaseService.deleteVaultAttachmentsForItem(itemId);
+            await OfflineStorageService.deleteAttachmentsForItem(itemId);
+            await _supabaseService.deleteVaultItem(itemId);
+            await OfflineStorageService.removeLocalItem(itemId);
+          } else {
+            await _supabaseService.upsertVaultItem(storageMap);
+            await OfflineStorageService.markItemSynced(
+              itemId,
+              storageMap['base_hash'] as String? ?? '',
+            );
+          }
+        } catch (e) {
+          debugPrint('Re-encrypt cloud push warning for $itemId: $e');
+        }
+      }
+      for (final attRow in stagedAttachmentRows) {
+        try {
+          await _supabaseService.upsertVaultAttachment(attRow);
+          await OfflineStorageService.markAttachmentSynced(attRow['id'] as String);
+        } catch (e) {
+          debugPrint(
+            'Re-encrypt attachment cloud push warning for ${attRow['id']}: $e',
+          );
+        }
+      }
+    }
   }
 
   /// Imports items and folders in bulk (e.g., from CSV/JSON password managers or backup).
@@ -1570,7 +1791,9 @@ class VaultProvider with ChangeNotifier {
       return;
     }
 
-    await OfflineStorageService.deleteAttachmentsForItem(id);
+    final isCloudActive =
+        SupabaseService.isInitialized && SupabaseService.currentUser != null;
+    await OfflineStorageService.markAttachmentsDeletedForItemLocally(id);
 
     final tombstone = {
       'id': id,
@@ -1587,8 +1810,10 @@ class VaultProvider with ChangeNotifier {
       preserveExistingBaseHash: true,
     );
 
-    if (SupabaseService.isInitialized && SupabaseService.currentUser != null) {
+    if (isCloudActive) {
       try {
+        await _supabaseService.deleteVaultAttachmentsForItem(id);
+        await OfflineStorageService.deleteAttachmentsForItem(id);
         await _supabaseService.deleteVaultItem(id);
         await OfflineStorageService.removeLocalItem(id);
       } catch (e) {

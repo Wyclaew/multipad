@@ -8,6 +8,7 @@
 #include <flutter/standard_method_codec.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "win32_window.h"
@@ -48,6 +49,7 @@ class FlutterWindow : public Win32Window {
   bool tray_added_ = false;
   bool hotkey_registered_ = false;
   bool explicit_quit_ = false;
+  std::optional<bool> last_is_maximized_;
   HWND hotkey_hwnd_ = nullptr;
   NOTIFYICONDATAW tray_icon_{};
 };

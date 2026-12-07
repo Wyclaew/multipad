@@ -1,9 +1,9 @@
 # MultiPad 🔐
 ### Zero-Knowledge, Cross-Platform Password Manager & Encrypted Vault
 
-[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg?style=flat-square)](https://github.com/Wyclaew/multipad/releases/tag/v1.4.0)
+[![Version](https://img.shields.io/badge/version-1.5.0-blue.svg?style=flat-square)](https://github.com/Wyclaew/multipad/releases/tag/v1.5.0)
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg?style=flat-square)](https://github.com/Wyclaew/multipad)
-[![E2E Test Suite](https://img.shields.io/badge/e2e%20tests-140%2F140%20passing-success.svg?style=flat-square)](test_e2e/)
+[![E2E Test Suite](https://img.shields.io/badge/e2e%20tests-259%2F259%20passing-success.svg?style=flat-square)](test_e2e/)
 [![Security](https://img.shields.io/badge/cryptography-Argon2id%20%7C%20AES--256--GCM-blue.svg?style=flat-square)](#-cryptographic-architecture--security-model)
 [![Zero-Knowledge](https://img.shields.io/badge/privacy-zero--knowledge-blueviolet.svg?style=flat-square)](#-security-principles)
 [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20WebExtension-orange.svg?style=flat-square)](#-quick-start--installation)
@@ -17,7 +17,7 @@ Your master password and unencrypted credentials **never leave your device**. Al
 
 ## 📑 Table of Contents
 
-- [v1.4.0 Release Highlights](#-v140-release-highlights)
+- [v1.5.0 Release Highlights](#-v150-release-highlights)
 - [Key Highlights](#-key-highlights)
 - [System Architecture](#-system-architecture)
 - [Cryptographic Architecture & Security Model](#-cryptographic-architecture--security-model)
@@ -42,9 +42,9 @@ Your master password and unencrypted credentials **never leave your device**. Al
 
 ---
 
-## 🚀 v1.4.0 Release Highlights
+## 🚀 v1.5.0 Release Highlights
 
-MultiPad **v1.4.0** represents a comprehensive modernization of the user interface across all platforms, enterprise-grade autofill enhancements on Android and Desktop Web Extensions, desktop frameless window styling, a dedicated Windows Inno Setup installer, and seamless in-place updates:
+MultiPad **v1.5.0** delivers storeless 1-step Firefox extension pairing & installation, Android Quick Settings Tile locked-vault unlock + credential & 2FA TOTP auto-injection, zero-knowledge AES-256-GCM encrypted attachment sync & Backup v4, unified platform branding with localized animated splash screen, frameless desktop chrome, Windows Inno Setup installer, and seamless in-place updates:
 
 1. **Material 3 UI Modernization**:
    - Modernized responsive user experience across Android, macOS, and Windows.
@@ -249,7 +249,7 @@ flutter build macos --release
 
 # Windows Executable & Inno Setup Installer
 flutter build windows --release
-iscc /DAppVersion=1.4.0 windows/installer/multipad_setup.iss
+iscc /DAppVersion=1.5.0 windows/installer/multipad_setup.iss
 
 # Linux Binary
 flutter build linux --release
@@ -284,7 +284,7 @@ MultiPad includes an exhaustive, tiered test suite guaranteeing cryptographic co
 # Run standard unit and widget test suite
 flutter test
 
-# Run the complete End-to-End (E2E) Test Suite (140/140 Tests Passing)
+# Run the complete End-to-End (E2E) Test Suite (259/259 Tests Passing)
 flutter test test_e2e/
 
 # Run specific E2E test tiers
@@ -302,7 +302,7 @@ flutter test test_e2e/tier4_real_world_scenarios_test.dart
 MultiPad/
 ├── lib/
 │   ├── main.dart                          # Application entry point & lifecycle observer
-│   ├── constants.dart                     # Design tokens (AppThemeConstants) & app version (1.4.0)
+│   ├── constants.dart                     # Design tokens (AppThemeConstants) & app version (1.5.0)
 │   ├── models/
 │   │   ├── vault_item.dart                # Polymorphic vault items & custom fields model
 │   │   ├── vault_folder.dart              # Folder hierarchy model
@@ -347,7 +347,7 @@ MultiPad/
 │           ├── AutofillCryptoStore.kt     # Secure Keystore store for cached autofill entries
 │           └── MultiPadQuickTileService.kt # Android Quick Settings tile service
 ├── extension/
-│   ├── manifest.json                      # Manifest V3 browser extension configuration (v1.4.0)
+│   ├── manifest.json                      # Manifest V3 browser extension configuration (v1.5.0)
 │   ├── background.js                      # Service worker communicating with 127.0.0.1:48292
 │   ├── content.js                         # In-field badge, floating dropdown, reactive injection
 │   └── popup.html / popup.js / popup.css  # 380x520px popup UI & inline password generator
@@ -355,7 +355,7 @@ MultiPad/
 │   └── installer/
 │       └── multipad_setup.iss             # Inno Setup Windows installer script (MultiPad-Windows-Setup.exe)
 ├── test/                                  # Comprehensive unit, widget, and platform tests
-├── test_e2e/                              # 140/140 E2E tests across Tiers 1-4
+├── test_e2e/                              # 259/259 E2E tests across Tiers 1-4
 ├── README.md                              # This documentation file
 └── SECURITY_COMPARISON.md                 # Concise Bitwarden security comparison report
 ```

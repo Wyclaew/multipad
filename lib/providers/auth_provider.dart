@@ -1123,6 +1123,7 @@ class AuthProvider with ChangeNotifier {
         prefs.getString(AppConstants.keyCachedEmail) ??
         '';
     final localItems = await OfflineStorageService.loadLocalItems();
+    final localAttachments = await OfflineStorageService.loadAllAttachments();
 
     return PairingPayload(
       supabaseUrl: prefs.getString(AppConstants.keySupabaseUrl) ??
@@ -1135,6 +1136,7 @@ class AuthProvider with ChangeNotifier {
           ? base64Encode(_masterKey!)
           : null,
       offlineItems: localItems,
+      offlineAttachments: localAttachments,
     );
   }
 
@@ -1173,6 +1175,13 @@ class AuthProvider with ChangeNotifier {
           rawItem,
           dirty: rawItem['dirty'] == true || rawItem['dirty'] == 1,
           baseHash: rawItem['base_hash']?.toString(),
+        );
+      }
+
+      for (final rawAtt in payload.offlineAttachments) {
+        await OfflineStorageService.upsertAttachment(
+          rawAtt,
+          dirty: rawAtt['dirty'] == true || rawAtt['dirty'] == 1,
         );
       }
 

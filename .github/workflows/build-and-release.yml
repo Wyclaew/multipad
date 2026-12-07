@@ -21,6 +21,14 @@ jobs:
       - name: Install SQLite runtime library
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run browser extension JS tests
+        run: node --test extension/test/*.test.js
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -30,10 +38,15 @@ jobs:
         run: flutter pub get
 
       - name: Run static analysis
-        run: flutter analyze --no-fatal-infos
+        run: |
+          flutter analyze --no-fatal-infos
+          flutter analyze --no-fatal-infos test_e2e/*.dart
 
       - name: Run unit & widget tests
         run: flutter test
+
+      - name: Run opaque-box E2E test suite
+        run: flutter test test_e2e/
 
   build-android:
     name: Build Android APK
@@ -60,11 +73,40 @@ jobs:
             flutter create . --platforms=android --org=com.multipad
           fi
 
+      - name: Configure Android Release Keystore (Optional)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/multipad-release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/multipad-release.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Get Flutter dependencies
         run: flutter pub get
 
       - name: Build Android Release APK
+        env:
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build apk --release --android-skip-build-dependency-validation
+
+      - name: Run Android Kotlin unit tests
+        working-directory: android
+        run: |
+          if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x ./gradlew
+            ./gradlew :app:testDebugUnitTest --no-daemon
+          else
+            GRADLE_BIN=$(find "$HOME/.gradle/wrapper/dists" -type f -path "*/bin/gradle" 2>/dev/null | head -n 1)
+            if [ -n "$GRADLE_BIN" ]; then
+              chmod +x "$GRADLE_BIN"
+              "$GRADLE_BIN" :app:testDebugUnitTest --no-daemon
+            else
+              gradle :app:testDebugUnitTest --no-daemon
+            fi
+          fi
 
       - name: Prepare APK artifact
         run: cp build/app/outputs/flutter-apk/app-release.apk MultiPad-Android.apk
@@ -100,13 +142,25 @@ jobs:
       - name: Build macOS Release App
         run: flutter build macos --release
 
-      - name: Sign App & Create DMG
+      - name: Verify Bundled Browser Extension & Sign App & Create DMG
         run: |
           APP_PATH="build/macos/Build/Products/Release/MultiPad.app"
           if [ ! -d "$APP_PATH" ]; then
             APP_PATH="build/macos/Build/Products/Release/multipad.app"
           fi
           echo "Found app at: $APP_PATH"
+
+          EXT_DST="$APP_PATH/Contents/Resources/extension"
+          if [ ! -f "$EXT_DST/multipad-firefox.xpi" ] || [ ! -f "$EXT_DST/manifest.json" ]; then
+            mkdir -p "$EXT_DST"
+            rsync -a --delete --exclude 'test' --exclude 'test/' --exclude '.DS_Store' extension/ "$EXT_DST/"
+          fi
+          rm -rf "$EXT_DST/test"
+          test -f "$EXT_DST/manifest.json"
+          test -f "$EXT_DST/multipad-firefox.xpi"
+          test -f "$EXT_DST/multipad-extension.zip"
+          echo "Verified bundled extension inside $EXT_DST"
+
           xattr -cr "$APP_PATH" || true
           codesign --force --deep --sign - "$APP_PATH" || true
 
@@ -166,6 +220,23 @@ jobs:
         run: |
           $env:CL = "/D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS"
           flutter build windows --release
+
+      - name: Verify Bundled Browser Extension in Windows Release
+        shell: pwsh
+        run: |
+          $extDst = "build\windows\x64\runner\Release\extension"
+          if (-not (Test-Path "$extDst\multipad-firefox.xpi") -or -not (Test-Path "$extDst\manifest.json")) {
+            New-Item -ItemType Directory -Force -Path $extDst | Out-Null
+            Get-ChildItem -Path "extension" -Force | Where-Object { $_.Name -ne "test" -and $_.Name -ne ".DS_Store" } | Copy-Item -Destination $extDst -Recurse -Force
+          }
+          if (Test-Path "$extDst\test") {
+            Remove-Item -Path "$extDst\test" -Recurse -Force
+          }
+          if (-not (Test-Path "$extDst\manifest.json") -or -not (Test-Path "$extDst\multipad-firefox.xpi") -or -not (Test-Path "$extDst\multipad-extension.zip")) {
+            Write-Error "Bundled extension files missing in Windows release directory!"
+            exit 1
+          }
+          Write-Host "Verified bundled extension files in $extDst"
 
       - name: Zip Windows Build
         shell: pwsh
@@ -232,10 +303,18 @@ jobs:
           name: windows-installer
           path: release-assets
 
-      - name: Compute SHA256SUMS.txt
+      - name: Stage Browser Extension Packages & Compute SHA256SUMS.txt
         run: |
+          cp extension/multipad-firefox.xpi release-assets/MultiPad-Firefox-Extension.xpi
+          cp extension/multipad-extension.zip release-assets/MultiPad-Browser-Extension.zip
           cd release-assets
-          sha256sum MultiPad-Android.apk MultiPad-macOS.dmg MultiPad-Windows-Setup.exe MultiPad-Windows.zip > SHA256SUMS.txt
+          sha256sum \
+            MultiPad-Android.apk \
+            MultiPad-macOS.dmg \
+            MultiPad-Windows-Setup.exe \
+            MultiPad-Windows.zip \
+            MultiPad-Firefox-Extension.xpi \
+            MultiPad-Browser-Extension.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Read Version from pubspec.yaml
@@ -262,26 +341,31 @@ jobs:
         run: |
           TAG_NAME="${{ steps.get_version.outputs.VERSION }}"
           gh release create "$TAG_NAME" \
+            --target "${{ github.sha }}" \
             release-assets/MultiPad-Android.apk \
             release-assets/MultiPad-macOS.dmg \
             release-assets/MultiPad-Windows-Setup.exe \
             release-assets/MultiPad-Windows.zip \
+            release-assets/MultiPad-Firefox-Extension.xpi \
+            release-assets/MultiPad-Browser-Extension.zip \
             release-assets/SHA256SUMS.txt \
             --title "MultiPad $TAG_NAME" \
             --notes "### 🚀 MultiPad En Güncel Sürüm ($TAG_NAME)
 
           **İndirme Dosyaları:**
-          - 📱 **Android:** \`MultiPad-Android.apk\` (Uygulama içi SHA-256 doğrulamalı güncelleme + Android Autofill + FLAG_SECURE)
-          - 🍎 **macOS:** \`MultiPad-macOS.dmg\` (MultiPad.app, Touch ID, Menü Çubuğu + \`⌘⇧Space\` Hızlı Arama)
-          - 🪟 **Windows Kurulum (Önerilen):** \`MultiPad-Windows-Setup.exe\` (Otomatik kurulum, Başlat Menüsü & Masaüstü kısayolları, üzerine temiz güncelleme)
-          - 💼 **Windows Taşınabilir:** \`MultiPad-Windows.zip\` (Sistem Tepsisi, \`Ctrl+Shift+Space\` Hızlı Arama, \`multipad.exe\`)
+          - 📱 **Android:** \`MultiPad-Android.apk\` (Uygulama içi SHA-256 doğrulamalı yerinde güncelleme + Android Autofill + Hızlı Ayarlar Kutucuğu + 2FA)
+          - 🍎 **macOS:** \`MultiPad-macOS.dmg\` (Çerçevesiz modern pencere, Touch ID, Menü Çubuğu + \`⌘⇧Space\` Hızlı Arama, yerinde otomatik güncelleme)
+          - 🪟 **Windows Kurulum (Önerilen):** \`MultiPad-Windows-Setup.exe\` (Otomatik kurulum, Başlat Menüsü & Masaüstü kısayolları, sessiz yerinde güncelleme & otomatik yeniden başlatma)
+          - 💼 **Windows Taşınabilir:** \`MultiPad-Windows.zip\` (Çerçevesiz pencere, Sistem Tepsisi, \`Ctrl+Shift+Space\` Hızlı Arama, \`multipad.exe\`)
+          - 🦊 **Firefox Eklentisi:** \`MultiPad-Firefox-Extension.xpi\` (Masaüstü uygulaması içinden tek tıkla mağazasız kurulum & otomatik eşleşme)
+          - 🌐 **Tarayıcı Eklentisi (ZIP):** \`MultiPad-Browser-Extension.zip\` (Chrome / Edge / Brave / Firefox Manifest V3)
           - 🔐 **Bütünlük Kontrolü:** \`SHA256SUMS.txt\`
 
           **Öne Çıkan Yenilikler ($TAG_NAME):**
-          - **Passkey (FIDO2 / WebAuthn):** Hesaplara özel passkey saklama ve Bitwarden'dan (fido2Credentials) eksiksiz içe aktarma desteği.
-          - **Biyometrik & Kilit Ergonomisi:** Açılışta otomatik biyometrik tetikleme, giriş ekranında yüzen mini parmak izi butonu, ayarlanabilir macOS arka plan kilidi ve Android ayarlar toleransı.
-          - **Masaüstü Tarayıcı Eklentisi:** Manifest V3 tarayıcı eklentisi (Chrome/Edge/Firefox) ve 127.0.0.1 üzerinde şifreli loopback köprüsü.
-          - **Güvenlik & Denetim:** Ayarlanabilir 2FA aralıkları (30/60/90 gün), şifreli Bitwarden JSON içe aktarımı, RAM bellek sıfırlama (zero-wiping), merkezi 1 Hz TOTP servisi ve kalibre edilmiş güvenlik denetimi.
-          - **Android Autofill:** Yeni ve güncellenen şifreleri otomatik yakalama (SaveInfo) ve Bildirim Paneli Hızlı Ayarlar Kutucuğu (Quick Settings Tile).
+          - **Mağazasız 1-Adımda Firefox Eklentisi & Kalıcı Köprü:** Uygulama içinden tek tıkla Firefox algılama, \`policies.json\` / \`.xpi\` kurulumu ve otomatik eşleştirme (\`127.0.0.1:48292\`).
+          - **Android Hızlı Doldurma (Quick Settings Tile) & 2FA:** Görev çubuğundan tek dokunuşla ekran bağlamını algılama, kasa kilitliyse biyometrik/PIN/şifre ile açıp kullanıcı adı, şifre ve varsa 2FA/TOTP doğrulama kodunu otomatik doldurma.
+          - **Çerçevesiz Masaüstü Tasarımı & Yerinde Güncelleme:** Windows ve macOS'ta özel çerçevesiz (frameless) pencere, DPI duyarlı boyutlandırma, Windows Inno Setup kurulum sihirbazı ve Windows/macOS/Android'de silmeden üzerine otomatik güncelleme.
+          - **Sıfır-Bilgi (Zero-Knowledge) Şifreli Dosya Ekleri:** AES-256-GCM şifreli dosya eklerinin bulut senkronizasyonu, cihaz eşleştirme ve Backup v4 yedekleme/geri yükleme desteği.
+          - **Yeni Marka Logosu & Animasyonlu Açılış Ekranı:** Tüm platformlarda birleşik ikon seti ve Türkçe/İngilizce animasyonlu açılış ekranı.
 
           > **macOS İlk Açılış Notu:** Apple Developer ID noter onayı olmadığından ilk açılışta macOS uyarı verirse **Sağ tık -> Aç** veya *Sistem Ayarları -> Gizlilik ve Güvenlik -> Yine de Aç* adımlarını izleyin."

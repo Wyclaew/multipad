@@ -564,6 +564,13 @@ void main() {
 
       String? mockClipboardContent;
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        nativeChannel,
+        (call) async {
+          if (call.method == 'copyConfidential') return false;
+          return null;
+        },
+      );
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform,
         (call) async {
           if (call.method == 'Clipboard.setData') {
@@ -574,7 +581,13 @@ void main() {
           return null;
         },
       );
-      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      addTearDown(() {
+        ClipboardService.cancelScheduledClear();
+        tester.binding.defaultBinaryMessenger
+            .setMockMethodCallHandler(nativeChannel, null);
+        tester.binding.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
 
       await tester.pumpWidget(
         _buildTestApp(
@@ -590,6 +603,7 @@ void main() {
       // Click copy username
       await tester.tap(copyButtons.first);
       await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
 
       expect(mockClipboardContent, 'copy_me_user');
       expect(find.byType(SnackBar), findsOneWidget);
@@ -601,12 +615,14 @@ void main() {
       // Click copy password
       await tester.tap(copyButtons.last);
       await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
 
       expect(mockClipboardContent, 'copy_me_password');
 
       // Clear active snackbars
       ScaffoldMessenger.of(tester.element(find.byType(PendingCaptureDialog))).clearSnackBars();
       await tester.pumpAndSettle();
+      ClipboardService.cancelScheduledClear();
     });
 
     testWidgets('editing custom title saves item with edited title', (tester) async {

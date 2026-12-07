@@ -1,5 +1,6 @@
 #include "win32_window.h"
 
+#include <algorithm>
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <flutter_windows.h>
@@ -205,7 +206,10 @@ Win32Window::MessageHandler(HWND hwnd,
       POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
       RECT rc;
       GetWindowRect(hwnd, &rc);
-      const int borderWidth = 6;
+      HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+      double scale_factor = dpi / 96.0;
+      const int borderWidth = (std::max)(6, Scale(6, scale_factor));
 
       bool left = pt.x >= rc.left && pt.x < rc.left + borderWidth;
       bool right = pt.x < rc.right && pt.x >= rc.right - borderWidth;

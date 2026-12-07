@@ -1,5 +1,6 @@
 package com.multipad.multipad
 
+import android.accessibilityservice.AccessibilityService
 import android.app.PendingIntent
 import android.content.Intent
 import android.graphics.drawable.Icon
@@ -38,22 +39,31 @@ class MultiPadQuickTileService : TileService() {
     override fun onClick() {
         super.onClick()
 
-        // 1. If Accessibility Service is running, directly trigger on-screen autofill
-        if (MultiPadAccessibilityService.isRunning) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                // Collapse quick settings shade
+        // 1. If Accessibility Service is running, dismiss QS shade and trigger async quick-fill
+        val accessibility = MultiPadAccessibilityService.instance
+        if (accessibility != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 try {
+                    accessibility.performGlobalAction(
+                        AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE,
+                    )
+                } catch (_: Exception) {}
+            } else {
+                try {
+                    @Suppress("DEPRECATION")
                     val collapseIntent = Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS)
+                    @Suppress("DEPRECATION")
                     sendBroadcast(collapseIntent)
-                } catch (_) {}
+                } catch (_: Exception) {}
             }
-            MultiPadAccessibilityService.instance?.performQuickFill()
+            accessibility.performQuickFillFromQuickTile()
             return
         }
 
-        // 2. Fallback: Launch Quick Search activity
+        // 2. Fallback: Launch Quick Search activity (user can search/unlock manually)
         val intent = Intent(this, MainActivity::class.java).apply {
             putExtra(MainActivity.EXTRA_MULTIPAD_ACTION, MainActivity.ACTION_QUICK_SEARCH)
+            putExtra(MainActivity.EXTRA_QUICK_FILL_PENDING, false)
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or

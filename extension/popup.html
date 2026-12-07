@@ -36,8 +36,28 @@
       </button>
     </nav>
 
+    <!-- Inline Feedback Banner (replaces blocking alert()) -->
+    <div id="popupBanner" class="popup-banner hidden" role="alert" aria-live="polite">
+      <span id="popupBannerText"></span>
+      <button id="popupBannerClose" class="banner-close" type="button" title="Dismiss">✕</button>
+    </div>
+
     <!-- Main Content Area -->
     <main class="popup-main">
+      <!-- 0. Offline View Panel -->
+      <section id="viewOffline" class="view-panel hidden">
+        <div class="empty-state">
+          <div class="empty-icon-offline">
+            <svg viewBox="0 0 24 24">
+              <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/>
+            </svg>
+          </div>
+          <h3>MultiPad Desktop Not Running</h3>
+          <p>Start the MultiPad desktop app so the local loopback bridge on <code id="offlineBridgeAddress">127.0.0.1:48292</code> is reachable.</p>
+          <button id="retryConnectionBtn" class="btn btn-primary btn-block" type="button">Retry Connection</button>
+        </div>
+      </section>
+
       <!-- 1. Unpaired View Panel -->
       <section id="viewUnpaired" class="view-panel hidden">
         <div class="empty-state">
@@ -103,9 +123,10 @@
         <div class="generator-output-card">
           <div id="generatedSecretText" class="secret-text" title="Click to copy">MultiPad#2026!</div>
           <div class="output-actions">
-            <button id="regenSecretBtn" class="btn-icon" title="Regenerate">🔄</button>
-            <button id="copySecretBtn" class="btn-icon" title="Copy to clipboard">📋</button>
-            <button id="fillSecretBtn" class="btn btn-primary btn-fill" title="Fill into active page">⚡ Fill</button>
+            <button id="regenSecretBtn" class="btn-icon" type="button" title="Regenerate">🔄</button>
+            <button id="copySecretBtn" class="btn-icon" type="button" title="Copy to clipboard">📋</button>
+            <button id="saveSecretBtn" class="btn-icon" type="button" title="Save to MultiPad vault">💾</button>
+            <button id="fillSecretBtn" class="btn btn-primary btn-fill" type="button" title="Fill into active page">⚡ Fill</button>
           </div>
         </div>
 
@@ -200,7 +221,7 @@
 
     <!-- Bottom Footer -->
     <footer class="popup-footer">
-      <span>MultiPad v1.4.1</span>
+      <span id="footerVersion">MultiPad v1.5.0</span>
       <span id="portIndicator">127.0.0.1:48292</span>
     </footer>
   </div>

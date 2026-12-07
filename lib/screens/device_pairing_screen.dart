@@ -179,6 +179,7 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
           masterSalt: payload.masterSalt,
           masterKeyBase64: payload.masterKeyBase64,
           offlineItems: const [],
+          offlineAttachments: const [],
         );
       }
       final token = await pairingService.createEncryptedSetupToken(
@@ -742,17 +743,22 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
             const SizedBox(height: 16),
             Row(
               children: [
-                Text(
-                  'Aynı Ağda Bulunan Cihazlar',
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.bold,
+                Expanded(
+                  child: Text(
+                    context.l10n.tr(
+                      'Aynı Ağda Bulunan Cihazlar',
+                      'Devices on Local Network',
+                    ),
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                const Spacer(),
                 TextButton.icon(
                   onPressed: _startListeningForHosts,
                   icon: const Icon(Icons.refresh, size: 16),
-                  label: const Text('Yenile'),
+                  label: Text(context.l10n.tr('Yenile', 'Refresh')),
                 ),
               ],
             ),

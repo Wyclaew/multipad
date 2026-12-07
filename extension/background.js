@@ -1,6 +1,25 @@
 // MultiPad Background Service Worker (Manifest V3)
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:48292';
+const BRIDGE_FETCH_TIMEOUT_MS = 4000;
+let autoPairInFlight = null;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = BRIDGE_FETCH_TIMEOUT_MS) {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timerId = setTimeout(() => {
+    try {
+      controller.abort();
+    } catch (_) {}
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timerId);
+  }
+}
 
 async function getStoredConfig() {
   let pairingToken = '';
@@ -15,12 +34,19 @@ async function getStoredConfig() {
     } catch (_) {}
   }
 
-  // Fallback to local storage if not in session
-  if (!pairingToken && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+  // Fallback to local storage for missing token or bridgeUrl
+  if (
+    (!pairingToken || bridgeUrl === DEFAULT_BRIDGE_URL) &&
+    typeof chrome !== 'undefined' &&
+    chrome.storage &&
+    chrome.storage.local
+  ) {
     try {
       const lData = await chrome.storage.local.get(['pairingToken', 'bridgeUrl']);
-      if (lData && lData.pairingToken) pairingToken = lData.pairingToken;
-      if (lData && lData.bridgeUrl) bridgeUrl = lData.bridgeUrl;
+      if (!pairingToken && lData && lData.pairingToken) pairingToken = lData.pairingToken;
+      if (bridgeUrl === DEFAULT_BRIDGE_URL && lData && lData.bridgeUrl) {
+        bridgeUrl = lData.bridgeUrl;
+      }
     } catch (_) {}
   }
 
@@ -43,9 +69,29 @@ async function setStoredToken(token) {
   }
 }
 
-async function updateBadge(status) {
+async function clearStoredToken() {
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session) {
+    try {
+      await chrome.storage.session.remove(['pairingToken']);
+    } catch (_) {}
+  }
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    try {
+      await chrome.storage.local.remove(['pairingToken']);
+    } catch (_) {}
+  }
+}
+
+async function updateBadge(status, paired = true) {
   try {
-    if (status === 'unlocked') {
+    if (typeof chrome === 'undefined' || !chrome.action) return;
+    if (status === 'offline') {
+      await chrome.action.setBadgeText({ text: '!' });
+      await chrome.action.setBadgeBackgroundColor({ color: '#6B7280' });
+    } else if (!paired) {
+      await chrome.action.setBadgeText({ text: '?' });
+      await chrome.action.setBadgeBackgroundColor({ color: '#F59E0B' });
+    } else if (status === 'unlocked') {
       await chrome.action.setBadgeText({ text: '' });
     } else if (status === 'locked') {
       await chrome.action.setBadgeText({ text: '🔒' });
@@ -61,32 +107,64 @@ async function updateBadge(status) {
 
 // Request helpers
 async function fetchBridgeStatus() {
-  const { bridgeUrl } = await getStoredConfig();
+  const { bridgeUrl, pairingToken } = await getStoredConfig();
+  const paired = Boolean(pairingToken);
   try {
-    const res = await fetch(`${bridgeUrl}/api/v1/status`, {
-      method: 'GET',
-      headers: { 'Accept': 'application/json' },
-    });
+    let res;
+    try {
+      res = await fetchWithTimeout(`${bridgeUrl}/api/v1/status`, {
+        method: 'GET',
+        headers: { 'Accept': 'application/json' },
+      });
+      if (res.status === 404) {
+        res = await fetchWithTimeout(`${bridgeUrl}/status`, {
+          method: 'GET',
+          headers: { 'Accept': 'application/json' },
+        });
+      }
+    } catch (primaryErr) {
+      if (primaryErr && primaryErr.name === 'AbortError') {
+        throw primaryErr;
+      }
+      res = await fetchWithTimeout(`${bridgeUrl}/status`, {
+        method: 'GET',
+        headers: { 'Accept': 'application/json' },
+      });
+    }
     if (!res.ok) {
-      // Fallback to /status if /api/v1/status not found
-      const fallback = await fetch(`${bridgeUrl}/status`);
-      const data = await fallback.json();
-      await updateBadge(data.status);
-      return { success: true, ...data };
+      await updateBadge('offline', paired);
+      return {
+        success: false,
+        bridgeReachable: false,
+        paired,
+        error: `Bridge error: HTTP ${res.status}`,
+      };
     }
     const data = await res.json();
-    await updateBadge(data.status);
-    return { success: true, ...data };
+    await updateBadge(data.status, paired);
+    return {
+      success: true,
+      ...data,
+      paired,
+      bridgeReachable: true,
+      version: data.version || null,
+      autoPairArmed: Boolean(data.autoPairArmed),
+    };
   } catch (err) {
-    await updateBadge('offline');
-    return { success: false, error: 'Bridge offline or unreachable' };
+    await updateBadge('offline', false);
+    return {
+      success: false,
+      bridgeReachable: false,
+      paired,
+      error: 'Bridge offline or unreachable',
+    };
   }
 }
 
 async function pairBridge(code = '') {
   const { bridgeUrl } = await getStoredConfig();
   try {
-    let res = await fetch(`${bridgeUrl}/api/v1/pair`, {
+    let res = await fetchWithTimeout(`${bridgeUrl}/api/v1/pair`, {
       method: 'POST',
       headers: {
         'Accept': 'application/json',
@@ -95,7 +173,7 @@ async function pairBridge(code = '') {
       body: JSON.stringify({ code: code }),
     });
     if (!res.ok && res.status === 404) {
-      res = await fetch(`${bridgeUrl}/pair`, {
+      res = await fetchWithTimeout(`${bridgeUrl}/pair`, {
         method: 'POST',
         headers: {
           'Accept': 'application/json',
@@ -120,14 +198,116 @@ async function pairBridge(code = '') {
   }
 }
 
+function isValidInstallTabUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === 'http:' &&
+      parsed.hostname === '127.0.0.1' &&
+      parsed.port === '48292' &&
+      (parsed.pathname === '/api/v1/extension/install' ||
+        parsed.pathname === '/extension/install')
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+async function autoPairBridge() {
+  const { bridgeUrl } = await getStoredConfig();
+  try {
+    let res = await fetchWithTimeout(`${bridgeUrl}/api/v1/pair/auto`, {
+      method: 'POST',
+      headers: {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    if (!res.ok && res.status === 404) {
+      res = await fetchWithTimeout(`${bridgeUrl}/pair/auto`, {
+        method: 'POST',
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      });
+    }
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      return {
+        success: false,
+        status: res.status,
+        error: errData.error || `Auto-pairing failed: HTTP ${res.status}`,
+      };
+    }
+    const data = await res.json();
+    if (data && data.token) {
+      await setStoredToken(data.token);
+      await fetchBridgeStatus();
+      return { success: true, token: data.token };
+    }
+    return { success: false, error: 'No token returned by bridge' };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
+
+async function tryAutoPairFromInstallTabs() {
+  if (autoPairInFlight) {
+    return autoPairInFlight;
+  }
+
+  autoPairInFlight = (async () => {
+    try {
+      const { pairingToken } = await getStoredConfig();
+      if (pairingToken) {
+        return { success: true, alreadyPaired: true };
+      }
+
+      let hasInstallTab = false;
+      if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.query) {
+        try {
+          const tabs = await chrome.tabs.query({ url: 'http://127.0.0.1:48292/*' });
+          if (Array.isArray(tabs)) {
+            hasInstallTab = tabs.some((t) => t && isValidInstallTabUrl(t.url));
+          }
+        } catch (_) {}
+      }
+
+      const status = await fetchBridgeStatus();
+      if (!status.success) {
+        return { success: false, error: status.error || 'Bridge offline' };
+      }
+
+      if (status.autoPairArmed === true || hasInstallTab) {
+        return await autoPairBridge();
+      }
+
+      return { success: false, error: 'Auto-pairing is not armed' };
+    } finally {
+      autoPairInFlight = null;
+    }
+  })();
+
+  return autoPairInFlight;
+}
+
 async function queryCredentials(url) {
   const { bridgeUrl, pairingToken } = await getStoredConfig();
   if (!pairingToken) {
-    return { success: false, error: 'Not paired with MultiPad desktop' };
+    return {
+      success: false,
+      unpaired: true,
+      unauthorized: true,
+      error: 'Not paired with MultiPad desktop',
+    };
   }
 
   try {
-    let res = await fetch(`${bridgeUrl}/api/v1/query`, {
+    let res = await fetchWithTimeout(`${bridgeUrl}/api/v1/query`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -137,7 +317,7 @@ async function queryCredentials(url) {
     });
 
     if (res.status === 404) {
-      res = await fetch(`${bridgeUrl}/query`, {
+      res = await fetchWithTimeout(`${bridgeUrl}/query`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -148,12 +328,18 @@ async function queryCredentials(url) {
     }
 
     if (res.status === 423) {
-      await updateBadge('locked');
+      await updateBadge('locked', true);
       return { success: false, locked: true, error: 'Vault is locked' };
     }
 
     if (res.status === 401) {
-      return { success: false, unauthorized: true, error: 'Invalid or expired pairing token' };
+      await clearStoredToken();
+      await updateBadge('unpaired', false);
+      return {
+        success: false,
+        unauthorized: true,
+        error: 'Invalid or expired pairing token',
+      };
     }
 
     if (!res.ok) {
@@ -161,10 +347,10 @@ async function queryCredentials(url) {
     }
 
     const data = await res.json();
-    await updateBadge('unlocked');
+    await updateBadge('unlocked', true);
     return { success: true, matches: data.matches || [] };
   } catch (err) {
-    await updateBadge('offline');
+    await updateBadge('offline', false);
     return { success: false, error: err.message };
   }
 }
@@ -172,11 +358,11 @@ async function queryCredentials(url) {
 async function captureCredential(url, username, password) {
   const { bridgeUrl, pairingToken } = await getStoredConfig();
   if (!pairingToken) {
-    return { success: false, error: 'Not paired' };
+    return { success: false, unpaired: true, unauthorized: true, error: 'Not paired' };
   }
 
   try {
-    let res = await fetch(`${bridgeUrl}/api/v1/capture`, {
+    let res = await fetchWithTimeout(`${bridgeUrl}/api/v1/capture`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -186,7 +372,7 @@ async function captureCredential(url, username, password) {
     });
 
     if (res.status === 404) {
-      res = await fetch(`${bridgeUrl}/capture`, {
+      res = await fetchWithTimeout(`${bridgeUrl}/capture`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -197,7 +383,18 @@ async function captureCredential(url, username, password) {
     }
 
     if (res.status === 423) {
+      await updateBadge('locked', true);
       return { success: false, locked: true, error: 'Vault is locked' };
+    }
+
+    if (res.status === 401) {
+      await clearStoredToken();
+      await updateBadge('unpaired', false);
+      return {
+        success: false,
+        unauthorized: true,
+        error: 'Invalid or expired pairing token',
+      };
     }
 
     if (!res.ok) {
@@ -210,9 +407,28 @@ async function captureCredential(url, username, password) {
   }
 }
 
-// Message routing
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+function handleRuntimeMessage(message, sender, sendResponse) {
+  if (
+    message &&
+    typeof message === 'object' &&
+    (message.action === 'QUERY_CREDENTIALS' || message.action === 'CAPTURE_CREDENTIAL') &&
+    sender &&
+    sender.tab &&
+    !sender.tab.url
+  ) {
+    sendResponse({
+      success: false,
+      error: 'Unauthorized: missing sender tab URL',
+    });
+    return false;
+  }
+
   (async () => {
+    if (!message || typeof message !== 'object' || typeof message.action !== 'string') {
+      sendResponse({ success: false, error: 'Invalid message' });
+      return;
+    }
+
     switch (message.action) {
       case 'CHECK_STATUS':
         sendResponse(await fetchBridgeStatus());
@@ -221,33 +437,66 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'PAIR':
         // Protect PAIR so in-page content scripts cannot trigger pairing
         if (sender && sender.tab) {
-          sendResponse({ success: false, error: 'Unauthorized: content scripts cannot initiate pairing' });
+          sendResponse({
+            success: false,
+            error: 'Unauthorized: content scripts cannot initiate pairing',
+          });
           break;
         }
         sendResponse(await pairBridge(message.code));
         break;
 
+      case 'TRY_AUTO_PAIR':
+        // Protect TRY_AUTO_PAIR so in-page content scripts cannot trigger auto-pairing
+        if (sender && sender.tab) {
+          sendResponse({
+            success: false,
+            error: 'Unauthorized: content scripts cannot initiate pairing',
+          });
+          break;
+        }
+        sendResponse(await tryAutoPairFromInstallTabs());
+        break;
+
       case 'QUERY_CREDENTIALS': {
         // Confused deputy protection: authenticate domain via browser-verified sender.tab.url
-        const targetUrl = (sender && sender.tab && sender.tab.url)
-          ? sender.tab.url
-          : (message.url || '');
-        sendResponse(await queryCredentials(targetUrl));
+        if (sender && sender.tab) {
+          if (!sender.tab.url) {
+            sendResponse({
+              success: false,
+              error: 'Unauthorized: missing sender tab URL',
+            });
+            break;
+          }
+          sendResponse(await queryCredentials(sender.tab.url));
+        } else {
+          sendResponse(await queryCredentials(message.url || ''));
+        }
         break;
       }
 
       case 'CAPTURE_CREDENTIAL': {
-        const targetUrl = (sender && sender.tab && sender.tab.url)
-          ? sender.tab.url
-          : (message.url || '');
-        sendResponse(await captureCredential(targetUrl, message.username, message.password));
+        if (sender && sender.tab) {
+          if (!sender.tab.url) {
+            sendResponse({
+              success: false,
+              error: 'Unauthorized: missing sender tab URL',
+            });
+            break;
+          }
+          sendResponse(await captureCredential(sender.tab.url, message.username, message.password));
+        } else {
+          sendResponse(await captureCredential(message.url || '', message.username, message.password));
+        }
         break;
       }
 
       case 'GET_CONFIG':
         // Protect GET_CONFIG so untrusted content scripts cannot extract pairing tokens
         if (sender && sender.tab) {
-          sendResponse({ error: 'Unauthorized: content scripts cannot access configuration' });
+          sendResponse({
+            error: 'Unauthorized: content scripts cannot access configuration',
+          });
           break;
         }
         sendResponse(await getStoredConfig());
@@ -258,9 +507,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
   })();
   return true; // Keep message port open for async response
-});
+}
 
-// Periodic heartbeat & tab listener
-chrome.tabs.onActivated.addListener(async () => {
-  await fetchBridgeStatus();
-});
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener(handleRuntimeMessage);
+}
+
+if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onActivated) {
+  chrome.tabs.onActivated.addListener(async () => {
+    await fetchBridgeStatus();
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    if (
+      (changeInfo && changeInfo.url && isValidInstallTabUrl(changeInfo.url)) ||
+      (tab && tab.url && isValidInstallTabUrl(tab.url) && changeInfo && changeInfo.status === 'complete')
+    ) {
+      tryAutoPairFromInstallTabs();
+    }
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    tryAutoPairFromInstallTabs();
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    tryAutoPairFromInstallTabs();
+  });
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    DEFAULT_BRIDGE_URL,
+    getStoredConfig,
+    setStoredToken,
+    clearStoredToken,
+    updateBadge,
+    fetchBridgeStatus,
+    pairBridge,
+    autoPairBridge,
+    isValidInstallTabUrl,
+    tryAutoPairFromInstallTabs,
+    queryCredentials,
+    captureCredential,
+    handleRuntimeMessage,
+  };
+}

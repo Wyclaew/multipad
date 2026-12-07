@@ -62,7 +62,7 @@ class DatabaseService {
 
     final db = await openDatabase(
       dbPath,
-      version: 1,
+      version: 2,
       singleInstance: _testDbPathOverride == null,
       onCreate: (db, version) async {
         await db.execute('''
@@ -87,6 +87,7 @@ class DatabaseService {
         await db.execute('''
           CREATE TABLE vault_attachments (
             id TEXT PRIMARY KEY,
+            user_id TEXT,
             item_id TEXT NOT NULL,
             file_name TEXT NOT NULL,
             mime_type TEXT NOT NULL,
@@ -95,12 +96,15 @@ class DatabaseService {
             ciphertext TEXT NOT NULL,
             iv TEXT NOT NULL,
             mac TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            is_deleted INTEGER NOT NULL DEFAULT 0,
+            dirty INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT
           )
         ''');
         await db.execute('''
           CREATE INDEX idx_vault_attachments_item
-          ON vault_attachments(item_id)
+          ON vault_attachments(item_id, is_deleted)
         ''');
 
         await db.execute('''
@@ -116,6 +120,32 @@ class DatabaseService {
           CREATE INDEX idx_security_logs_created
           ON security_logs(created_at DESC)
         ''');
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          final cols = await db.rawQuery('PRAGMA table_info(vault_attachments)');
+          final colNames = cols.map((c) => c['name']?.toString()).toSet();
+          if (!colNames.contains('user_id')) {
+            await db.execute(
+              'ALTER TABLE vault_attachments ADD COLUMN user_id TEXT',
+            );
+          }
+          if (!colNames.contains('is_deleted')) {
+            await db.execute(
+              'ALTER TABLE vault_attachments ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0',
+            );
+          }
+          if (!colNames.contains('dirty')) {
+            await db.execute(
+              'ALTER TABLE vault_attachments ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0',
+            );
+          }
+          if (!colNames.contains('updated_at')) {
+            await db.execute(
+              'ALTER TABLE vault_attachments ADD COLUMN updated_at TEXT',
+            );
+          }
+        }
       },
     );
 

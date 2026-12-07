@@ -3,8 +3,8 @@
 import 'package:flutter/material.dart';
 
 class AppConstants {
-  static const String appVersion = '1.4.1';
-  static const int buildNumber = 5;
+  static const String appVersion = '1.5.0';
+  static const int buildNumber = 6;
 
   // Can be configured here or entered directly in the app's Setup / Settings screen.
   static const String defaultSupabaseUrl = '';
@@ -58,6 +58,12 @@ class AppConstants {
   static const String keyTrayEnabled = 'multipad_tray_enabled';
   static const String keyGlobalHotkeyEnabled = 'multipad_global_hotkey_enabled';
   static const String keyAutofillEnabled = 'multipad_autofill_enabled';
+  static const String keyAutoCheckUpdates = 'multipad_auto_check_updates';
+  static const String keyLastUpdateCheckIso = 'multipad_last_update_check_iso';
+  static const String keyDesktopWindowMaximized =
+      'multipad_desktop_window_maximized';
+  static const String keyDesktopWindowWidth = 'multipad_desktop_window_width';
+  static const String keyDesktopWindowHeight = 'multipad_desktop_window_height';
 
   // Crypto parameters
   static const int pbkdf2Iterations = 100000;

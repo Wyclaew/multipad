@@ -3,9 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:uuid/uuid.dart';
+import 'package:multipad/constants.dart';
 import 'package:multipad/models/vault_item.dart';
 import 'package:multipad/services/crypto_service.dart';
+import 'package:multipad/services/extension_installer_service.dart';
 import 'package:multipad/services/totp_service.dart';
 
 /// Local authenticated loopback HTTP bridge service connecting desktop browser
@@ -14,8 +17,10 @@ import 'package:multipad/services/totp_service.dart';
 /// Binds strictly to 127.0.0.1 (default port: 48292).
 class BrowserBridgeService with ChangeNotifier {
   static const int defaultPort = 48292;
-  static const String currentVersion = '1.4.0';
+  static const String currentVersion = AppConstants.appVersion;
   static const int maxBodyBytes = 256 * 1024; // 256 KB max payload
+  static const String pairingTokenStorageKey =
+      'multipad_browser_pairing_token_v1';
 
   // Singleton reference
   static BrowserBridgeService? instance;
@@ -25,11 +30,25 @@ class BrowserBridgeService with ChangeNotifier {
   final Future<void> Function(VaultItem item)? onSaveItem;
   final void Function(Map<String, dynamic> data)? onCredentialCaptured;
   final Future<bool> Function(String code)? onPairingApproval;
+  final FlutterSecureStorage _secureStorage;
+  final String? Function()? _xpiPathProvider;
 
   HttpServer? _server;
   StreamSubscription<HttpRequest>? _subscription;
   String _pairingToken;
   String _pairingCode;
+  bool _hasExplicitInitialToken;
+  bool _tokenLoadedFromStorage = false;
+  bool _storageAvailable = true;
+  String? _pendingPersistToken;
+  bool _persistInFlight = false;
+  Future<void>? _persistFuture;
+  String? _lastError;
+  final Set<String> _pairedOrigins = <String>{};
+  int _pairedAnonymousCount = 0;
+  DateTime? _lastPairedAt;
+  DateTime? _autoPairExpiresAt;
+  bool _autoPairConsumed = false;
 
   BrowserBridgeService({
     required this.isUnlocked,
@@ -39,8 +58,18 @@ class BrowserBridgeService with ChangeNotifier {
     this.onPairingApproval,
     String? initialToken,
     String? initialPairingCode,
-  })  : _pairingToken = initialToken ?? const Uuid().v4(),
-        _pairingCode = initialPairingCode ?? _generatePairingCode() {
+    FlutterSecureStorage? secureStorage,
+    String? Function()? xpiPathProvider,
+  })  : _secureStorage = secureStorage ??
+            const FlutterSecureStorage(
+              aOptions: AndroidOptions(encryptedSharedPreferences: true),
+              mOptions: MacOsOptions(useDataProtectionKeyChain: false),
+              wOptions: WindowsOptions(useBackwardCompatibility: true),
+            ),
+        _xpiPathProvider = xpiPathProvider,
+        _pairingToken = initialToken ?? const Uuid().v4(),
+        _pairingCode = initialPairingCode ?? _generatePairingCode(),
+        _hasExplicitInitialToken = initialToken != null {
     instance ??= this;
   }
 
@@ -52,14 +81,117 @@ class BrowserBridgeService with ChangeNotifier {
   bool get isRunning => _server != null;
   bool get isPortBound => _server != null;
   int get port => _server?.port ?? 0;
+  int get boundPort => _server?.port ?? 0;
   String get pairingToken => _pairingToken;
   String get pairingCode => _pairingCode;
   String get baseUrl => 'http://127.0.0.1:$port';
+  String? get lastError => _lastError;
+  int get pairedExtensionCount => _pairedOrigins.length + _pairedAnonymousCount;
+  DateTime? get lastPairedAt => _lastPairedAt;
+  bool get isAutoPairArmed =>
+      _autoPairExpiresAt != null &&
+      !_autoPairConsumed &&
+      DateTime.now().toUtc().isBefore(_autoPairExpiresAt!);
+
+  /// Arms a short-lived, single-use desktop-triggered auto-pairing window.
+  void armAutoPairing({Duration ttl = const Duration(minutes: 2)}) {
+    _autoPairExpiresAt = DateTime.now().toUtc().add(ttl);
+    _autoPairConsumed = false;
+    notifyListeners();
+  }
+
+  /// Disarms any active auto-pairing window.
+  void disarmAutoPairing() {
+    _autoPairExpiresAt = null;
+    _autoPairConsumed = false;
+    notifyListeners();
+  }
+
+  /// Loads persisted pairing token from secure storage or persists the current
+  /// one if none is stored yet. Falls back safely to in-memory token when
+  /// secure storage is unavailable (e.g., pure-Dart tests).
+  Future<String> getOrCreatePairingToken() async {
+    if (_hasExplicitInitialToken || _tokenLoadedFromStorage) {
+      return _pairingToken;
+    }
+    if (_storageAvailable) {
+      try {
+        final stored = await _secureStorage.read(key: pairingTokenStorageKey);
+        if (stored != null && stored.trim().isNotEmpty) {
+          _pairingToken = stored.trim();
+          _tokenLoadedFromStorage = true;
+          notifyListeners();
+          return _pairingToken;
+        }
+        await _secureStorage.write(
+          key: pairingTokenStorageKey,
+          value: _pairingToken,
+        );
+        _tokenLoadedFromStorage = true;
+        return _pairingToken;
+      } catch (_) {
+        _storageAvailable = false;
+      }
+    }
+    _tokenLoadedFromStorage = true;
+    return _pairingToken;
+  }
+
+  void _persistTokenAsync(String token) {
+    if (!_storageAvailable) return;
+    _pendingPersistToken = token;
+    if (_persistInFlight) return;
+    _persistInFlight = true;
+    _persistFuture = Future<void>.microtask(() async {
+      try {
+        while (_storageAvailable && _pendingPersistToken != null) {
+          final toWrite = _pendingPersistToken!;
+          _pendingPersistToken = null;
+          await _secureStorage.write(
+            key: pairingTokenStorageKey,
+            value: toWrite,
+          );
+        }
+      } catch (_) {
+        _storageAvailable = false;
+        _pendingPersistToken = null;
+      } finally {
+        _persistInFlight = false;
+        _persistFuture = null;
+      }
+    });
+  }
+
+  /// Waits for any in-flight async pairing-token persistence write to finish.
+  @visibleForTesting
+  Future<void> flushTokenPersistenceForTest() async {
+    while (_persistFuture != null) {
+      await _persistFuture;
+    }
+  }
+
+  void _recordPairing(String origin) {
+    final clean = origin.trim();
+    if (clean.isNotEmpty) {
+      _pairedOrigins.add(clean);
+    } else {
+      _pairedAnonymousCount++;
+    }
+    _lastPairedAt = DateTime.now().toUtc();
+    notifyListeners();
+  }
 
   /// Generates a fresh pairing token and code and returns the token.
   String rotatePairingToken() {
     _pairingToken = const Uuid().v4();
     _pairingCode = _generatePairingCode();
+    _hasExplicitInitialToken = false;
+    _tokenLoadedFromStorage = true;
+    _autoPairExpiresAt = null;
+    _autoPairConsumed = false;
+    _pairedOrigins.clear();
+    _pairedAnonymousCount = 0;
+    _persistTokenAsync(_pairingToken);
     notifyListeners();
     return _pairingToken;
   }
@@ -291,13 +423,30 @@ class BrowserBridgeService with ChangeNotifier {
 
     final targetAddress = address ?? InternetAddress.loopbackIPv4;
     if (!targetAddress.isLoopback) {
-      throw ArgumentError('BrowserBridgeService must strictly bind to loopback address (127.0.0.1).');
+      throw ArgumentError(
+        'BrowserBridgeService must strictly bind to loopback address (127.0.0.1).',
+      );
     }
 
+    await getOrCreatePairingToken();
+
     instance = this;
-    _server = await HttpServer.bind(targetAddress, port);
-    _subscription = _server!.listen(_handleHttpRequest);
-    notifyListeners();
+    try {
+      _server = await HttpServer.bind(targetAddress, port);
+      _lastError = null;
+      _subscription = _server!.listen(_handleHttpRequest);
+      notifyListeners();
+    } on SocketException catch (e) {
+      _server = null;
+      _lastError = 'Failed to bind ${targetAddress.address}:$port (${e.message})';
+      notifyListeners();
+      rethrow;
+    } catch (e) {
+      _server = null;
+      _lastError = e.toString();
+      notifyListeners();
+      rethrow;
+    }
   }
 
   /// Stops the bridge server and cleans up resources.
@@ -396,8 +545,129 @@ class BrowserBridgeService with ChangeNotifier {
           jsonEncode({
             'status': isUnlocked() ? 'unlocked' : 'locked',
             'version': currentVersion,
+            'autoPairArmed': isAutoPairArmed,
           }),
         );
+        await response.close();
+        return;
+      }
+
+      // Loopback Firefox XPI download endpoint (Host + Origin guarded above)
+      if (path == '/extension/multipad-firefox.xpi' && request.method == 'GET') {
+        String? xpiPath =
+            _xpiPathProvider?.call() ?? ExtensionInstallerService.getXpiPath();
+        if (_xpiPathProvider == null &&
+            (xpiPath == null || !File(xpiPath).existsSync())) {
+          await ExtensionInstallerService.ensureExtensionExtracted();
+          xpiPath = ExtensionInstallerService.getXpiPath();
+        }
+        if (xpiPath == null || !File(xpiPath).existsSync()) {
+          response.statusCode = HttpStatus.notFound;
+          response.headers.contentType = ContentType.json;
+          response.write(
+            jsonEncode({'error': 'Firefox XPI package not found'}),
+          );
+          await response.close();
+          return;
+        }
+        response.statusCode = HttpStatus.ok;
+        response.headers.contentType =
+            ContentType('application', 'x-xpinstall');
+        response.headers.set(
+          'Content-Disposition',
+          'inline; filename="multipad-firefox.xpi"',
+        );
+        response.headers.set('X-Content-Type-Options', 'nosniff');
+        response.headers.set('Cache-Control', 'no-store');
+        await response.addStream(File(xpiPath).openRead());
+        await response.close();
+        return;
+      }
+
+      // Loopback Firefox local install helper page (no secrets embedded)
+      if (path == '/extension/install' && request.method == 'GET') {
+        String? xpiPath =
+            _xpiPathProvider?.call() ?? ExtensionInstallerService.getXpiPath();
+        if (_xpiPathProvider == null &&
+            (xpiPath == null || !File(xpiPath).existsSync())) {
+          await ExtensionInstallerService.ensureExtensionExtracted();
+          xpiPath = ExtensionInstallerService.getXpiPath();
+        }
+        final manifestPath =
+            ExtensionInstallerService.getManifestPath() ?? 'extension/manifest.json';
+        final escapedManifestPath = const HtmlEscape().convert(manifestPath);
+        final autoPairStatus = isAutoPairArmed
+            ? 'Auto-pairing armed (extension will pair automatically once loaded)'
+            : 'Manual 6-digit PIN required';
+        final xpiAvailable = xpiPath != null && File(xpiPath).existsSync();
+
+        response.statusCode = HttpStatus.ok;
+        response.headers.contentType = ContentType.html;
+        response.headers.set('Cache-Control', 'no-store');
+        response.headers.set('X-Content-Type-Options', 'nosniff');
+        response.headers.set(
+          'Content-Security-Policy',
+          "default-src 'none'; style-src 'unsafe-inline'",
+        );
+        response.write('''<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>MultiPad Browser Extension Setup</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0F172A; color: #F8FAFC; margin: 0; padding: 32px; }
+    .card { max-width: 640px; margin: 0 auto; background: #1E293B; border: 1px solid #334155; border-radius: 12px; padding: 24px; }
+    h1 { margin-top: 0; color: #818CF8; font-size: 20px; }
+    .status { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: rgba(129, 140, 248, 0.15); color: #A5B4FC; margin-bottom: 16px; }
+    .btn { display: inline-block; padding: 10px 16px; background: #818CF8; color: #0F172A; text-decoration: none; border-radius: 8px; font-weight: 700; margin: 8px 0; }
+    code { display: block; background: #0B1120; padding: 10px 12px; border-radius: 6px; border: 1px solid #334155; word-break: break-all; font-size: 12px; color: #E2E8F0; }
+    p, li { color: #CBD5E1; font-size: 14px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>MultiPad Firefox Extension Setup</h1>
+    <div class="status">$autoPairStatus</div>
+    ${xpiAvailable ? '<p><a class="btn" href="/api/v1/extension/multipad-firefox.xpi">Install MultiPad (.xpi)</a></p>' : '<p>XPI package not found on disk; use Temporary Add-on below.</p>'}
+    <p>For standard Firefox Release (unsigned add-on), open <strong>about:debugging#/runtime/this-firefox</strong>, click <em>Load Temporary Add-on...</em>, and select:</p>
+    <code>$escapedManifestPath</code>
+    <p>Strictly loopback-only (<code>127.0.0.1:$boundPort</code>). Version $currentVersion.</p>
+  </div>
+</body>
+</html>''');
+        await response.close();
+        return;
+      }
+
+      // Zero-copy auto-pairing endpoint (single-use, desktop-armed, extension origin only)
+      if (path == '/pair/auto' && request.method == 'POST') {
+        if (!hasValidExtensionOrigin) {
+          response.statusCode = HttpStatus.forbidden;
+          response.headers.contentType = ContentType.json;
+          response.write(
+            jsonEncode({'error': 'Extension origin required for auto-pairing'}),
+          );
+          await response.close();
+          return;
+        }
+
+        if (!isAutoPairArmed) {
+          response.statusCode = HttpStatus.unauthorized;
+          response.headers.contentType = ContentType.json;
+          response.write(
+            jsonEncode({'error': 'Auto-pairing window is not active'}),
+          );
+          await response.close();
+          return;
+        }
+
+        _autoPairConsumed = true;
+        _autoPairExpiresAt = null;
+        _recordPairing(origin);
+
+        response.statusCode = HttpStatus.ok;
+        response.headers.contentType = ContentType.json;
+        response.write(jsonEncode({'token': _pairingToken}));
         await response.close();
         return;
       }
@@ -453,6 +723,7 @@ class BrowserBridgeService with ChangeNotifier {
           return;
         }
 
+        _recordPairing(origin);
         response.statusCode = HttpStatus.ok;
         response.headers.contentType = ContentType.json;
         response.write(jsonEncode({'token': _pairingToken}));

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../l10n/app_localizations.dart';
 import '../providers/auth_provider.dart';
+import '../services/native_bridge_service.dart';
 import 'device_pairing_screen.dart';
 
 class AuthScreen extends StatefulWidget {
@@ -405,12 +406,31 @@ class _AuthScreenState extends State<AuthScreen> {
     final remLockout = auth.remainingLockout;
     final isLockedOut = remLockout > Duration.zero;
     final showPinEntry = !_isRegistering && auth.isQuickPinEnabled && _usePinMode;
+    final quickCtx = NativeBridgeService.lastQuickSearchContext;
+    final quickTarget = (quickCtx?.domain?.isNotEmpty ?? false)
+        ? quickCtx!.domain!
+        : (quickCtx?.packageName ?? '');
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Icon(Icons.shield_outlined, size: 56, color: Colors.indigoAccent),
+        Center(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: Image.asset(
+              'assets/images/multipad_logo.png',
+              width: 64,
+              height: 64,
+              fit: BoxFit.contain,
+              errorBuilder: (_, __, ___) => const Icon(
+                Icons.shield_outlined,
+                size: 56,
+                color: Colors.indigoAccent,
+              ),
+            ),
+          ),
+        ),
         const SizedBox(height: 12),
         Text(
           'MultiPad',
@@ -422,10 +442,51 @@ class _AuthScreenState extends State<AuthScreen> {
         ),
         const SizedBox(height: 4),
         Text(
-          'Zero-Knowledge Şifreli Kasa',
+          l10n.tr(
+            'Zero-Knowledge Şifreli Kasa',
+            'Zero-Knowledge Encrypted Vault',
+          ),
           style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
           textAlign: TextAlign.center,
         ),
+        if (!_isRegistering && quickCtx != null && quickCtx.quickFillPending) ...[
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.primaryContainer.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: theme.colorScheme.primary.withValues(alpha: 0.35),
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.bolt_rounded, size: 18, color: theme.colorScheme.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    quickTarget.isNotEmpty
+                        ? l10n.tr(
+                            'Hızlı Doldurma hazır: $quickTarget',
+                            'Quick Fill pending: $quickTarget',
+                          )
+                        : l10n.tr(
+                            'Hızlı Doldurma için kasayı açın',
+                            'Unlock vault to complete Quick Fill',
+                          ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: theme.colorScheme.onPrimaryContainer,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 20),
 
         if (isLockedOut) ...[
@@ -644,15 +705,26 @@ class _AuthScreenState extends State<AuthScreen> {
           },
           child: Text(
             _isRegistering
-                ? 'Zaten hesabınız var mı? Giriş Yapın'
-                : 'İlk kez mi kullanıyorsunuz? Yeni Hesap Oluşturun',
+                ? l10n.tr(
+                    'Zaten hesabınız var mı? Giriş Yapın',
+                    'Already have an account? Sign In',
+                  )
+                : l10n.tr(
+                    'İlk kez mi kullanıyorsunuz? Yeni Hesap Oluşturun',
+                    'New to MultiPad? Create an Account',
+                  ),
+            textAlign: TextAlign.center,
           ),
         ),
         TextButton.icon(
           icon: const Icon(Icons.devices_other, size: 18),
-          label: const Text(
-            'Başka Cihazdan Aktar / Eşleştir',
-            style: TextStyle(fontSize: 13),
+          label: Text(
+            l10n.tr(
+              'Başka Cihazdan Aktar / Eşleştir',
+              'Transfer / Pair From Another Device',
+            ),
+            style: const TextStyle(fontSize: 13),
+            overflow: TextOverflow.ellipsis,
           ),
           onPressed: () {
             Navigator.of(context).push(
@@ -665,9 +737,13 @@ class _AuthScreenState extends State<AuthScreen> {
         ),
         TextButton.icon(
           icon: const Icon(Icons.settings_ethernet, size: 16),
-          label: const Text(
-            'Bulut Sunucu Ayarı (Supabase)',
-            style: TextStyle(fontSize: 12),
+          label: Text(
+            l10n.tr(
+              'Bulut Sunucu Ayarı (Supabase)',
+              'Cloud Server Settings (Supabase)',
+            ),
+            style: const TextStyle(fontSize: 12),
+            overflow: TextOverflow.ellipsis,
           ),
           onPressed: () => setState(() => _isConfiguringSupabase = true),
         ),

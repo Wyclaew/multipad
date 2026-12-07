@@ -14,9 +14,13 @@ import 'screens/splash_screen.dart';
 import 'services/browser_bridge_service.dart';
 import 'services/native_bridge_service.dart';
 import 'services/pending_capture_coordinator.dart';
+import 'services/totp_service.dart';
 import 'services/totp_ticker_service.dart';
+import 'services/update_service.dart';
+import 'models/vault_item.dart';
 import 'widgets/desktop_title_bar.dart';
 import 'widgets/quick_search_dialog.dart';
+import 'widgets/update_dialog.dart';
 
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
 
@@ -25,7 +29,18 @@ void main() async {
   runApp(const MultiPadApp(showSplash: true));
 }
 
-class MultiPadApp extends StatelessWidget {
+@visibleForTesting
+class AppNavigatorObserver extends NavigatorObserver {
+  void Function(Route<dynamic>? oldRoute)? onRouteReplaced;
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    super.didReplace(newRoute: newRoute, oldRoute: oldRoute);
+    onRouteReplaced?.call(oldRoute);
+  }
+}
+
+class MultiPadApp extends StatefulWidget {
   final AuthProvider? authProvider;
   final SettingsProvider? settingsProvider;
   final VaultProvider? vaultProvider;
@@ -40,6 +55,13 @@ class MultiPadApp extends StatelessWidget {
     this.home,
     this.showSplash = false,
   });
+
+  @override
+  State<MultiPadApp> createState() => _MultiPadAppState();
+}
+
+class _MultiPadAppState extends State<MultiPadApp> {
+  final AppNavigatorObserver _navigatorObserver = AppNavigatorObserver();
 
   ThemeData _buildTheme(Brightness brightness, {bool amoled = false}) {
     final isDark = brightness == Brightness.dark;
@@ -293,14 +315,14 @@ class MultiPadApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    AuthProvider? inheritedAuth = authProvider;
+    AuthProvider? inheritedAuth = widget.authProvider;
     if (inheritedAuth == null) {
       try {
         inheritedAuth = Provider.of<AuthProvider>(context, listen: false);
       } catch (_) {}
     }
 
-    SettingsProvider? inheritedSettings = settingsProvider;
+    SettingsProvider? inheritedSettings = widget.settingsProvider;
     if (inheritedSettings == null) {
       try {
         inheritedSettings =
@@ -308,12 +330,14 @@ class MultiPadApp extends StatelessWidget {
       } catch (_) {}
     }
 
-    VaultProvider? inheritedVault = vaultProvider;
+    VaultProvider? inheritedVault = widget.vaultProvider;
     if (inheritedVault == null) {
       try {
         inheritedVault = Provider.of<VaultProvider>(context, listen: false);
       } catch (_) {}
     }
+
+    final bool hasSplash = widget.showSplash && widget.home == null;
 
     return MultiProvider(
       providers: [
@@ -365,6 +389,7 @@ class MultiPadApp extends StatelessWidget {
         builder: (context, auth, settings, _) {
           return MaterialApp(
             navigatorKey: rootNavigatorKey,
+            navigatorObservers: [_navigatorObserver],
             title: 'MultiPad',
             debugShowCheckedModeBanner: false,
             themeMode: settings.themeMode,
@@ -390,6 +415,8 @@ class MultiPadApp extends StatelessWidget {
                   textScaler: TextScaler.linear(settings.fontScale),
                 ),
                 child: VaultLifecycleShell(
+                  splashObserver: _navigatorObserver,
+                  hasSplash: hasSplash,
                   child: isDesktop
                       ? Scaffold(
                           body: Column(
@@ -405,8 +432,8 @@ class MultiPadApp extends StatelessWidget {
                 ),
               );
             },
-            home: home ??
-                (showSplash
+            home: widget.home ??
+                (widget.showSplash
                     ? SplashScreen(
                         nextScreen: auth.isUnlocked
                             ? const HomeScreen()
@@ -425,7 +452,18 @@ class MultiPadApp extends StatelessWidget {
 @visibleForTesting
 class VaultLifecycleShell extends StatefulWidget {
   final Widget child;
-  const VaultLifecycleShell({super.key, required this.child});
+  final AppNavigatorObserver? splashObserver;
+  final bool hasSplash;
+
+  const VaultLifecycleShell({
+    super.key,
+    required this.child,
+    this.splashObserver,
+    this.hasSplash = false,
+  });
+
+  @visibleForTesting
+  static Future<UpdateInfo?> Function()? debugStartupUpdateChecker;
 
   @override
   State<VaultLifecycleShell> createState() => VaultLifecycleShellState();
@@ -434,9 +472,16 @@ class VaultLifecycleShell extends StatefulWidget {
 class VaultLifecycleShellState extends State<VaultLifecycleShell>
     with WidgetsBindingObserver {
   Timer? _inactivityTimer;
+  Timer? _metricsDebounceTimer;
   int _lastTimeoutMinutes = -1;
   bool _wasUnlocked = false;
   bool _quickSearchDialogOpen = false;
+  bool _awaitingSplashCompletion = false;
+  bool _deferredQuickSearch = false;
+  bool _hasTriggeredStartupUpdateCheck = false;
+  bool _isCheckingStartupUpdate = false;
+  bool _hasRestoredWindowGeometry = false;
+  QuickSearchContext? _pendingQuickSearchContext;
   BrowserBridgeService? _browserBridge;
 
   BrowserBridgeService? get browserBridge => _browserBridge;
@@ -466,9 +511,13 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
   @override
   void initState() {
     super.initState();
+    _awaitingSplashCompletion = widget.hasSplash;
+    widget.splashObserver?.onRouteReplaced = _handleRouteReplaced;
     WidgetsBinding.instance.addObserver(this);
+    NativeBridgeService.addWindowMaximizedListener(_onWindowMaximizedChanged);
     NativeBridgeService.initialize(
       onQuickSearchRequested: () => _handleQuickSearchRequested(),
+      onQuickSearchContextRequested: _handleQuickSearchContextRequested,
       onLockVaultRequested: _handleNativeLockRequested,
     );
     if ((Platform.isMacOS || Platform.isWindows) &&
@@ -478,12 +527,74 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
   }
 
   @override
+  void didUpdateWidget(covariant VaultLifecycleShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.splashObserver != widget.splashObserver) {
+      if (oldWidget.splashObserver?.onRouteReplaced == _handleRouteReplaced) {
+        oldWidget.splashObserver?.onRouteReplaced = null;
+      }
+      widget.splashObserver?.onRouteReplaced = _handleRouteReplaced;
+    }
+    if (widget.hasSplash && !oldWidget.hasSplash) {
+      _awaitingSplashCompletion = true;
+    }
+  }
+
+  void _handleRouteReplaced(Route<dynamic>? oldRoute) {
+    if (!mounted) return;
+    if (_awaitingSplashCompletion) {
+      _awaitingSplashCompletion = false;
+      if (_deferredQuickSearch) {
+        _deferredQuickSearch = false;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _handleQuickSearchRequested();
+          }
+        });
+      }
+      return;
+    }
+    if (_quickSearchDialogOpen && oldRoute is PopupRoute) {
+      _quickSearchDialogOpen = false;
+      _deferredQuickSearch = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _handleQuickSearchRequested();
+        }
+      });
+    }
+  }
+
+  void _onWindowMaximizedChanged(bool isMaximized) {
+    if (!mounted) return;
+    context.read<SettingsProvider>().setDesktopWindowMaximized(isMaximized);
+  }
+
+  void _handleQuickSearchContextRequested(QuickSearchContext? ctx) {
+    _pendingQuickSearchContext = ctx;
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final auth = context.watch<AuthProvider>();
     final settings = context.watch<SettingsProvider>();
+
+    if (settings.isLoaded && !_hasRestoredWindowGeometry) {
+      _hasRestoredWindowGeometry = true;
+      if (NativeBridgeService.isDesktopPlatform &&
+          !Platform.environment.containsKey('FLUTTER_TEST')) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            restoreDesktopWindowStateIfNeeded(settings);
+          }
+        });
+      }
+    }
+
     if (_lastTimeoutMinutes != settings.autoLockMinutes ||
         _wasUnlocked != auth.isUnlocked) {
+      final bool lockStateChanged = _wasUnlocked != auth.isUnlocked;
       if (_wasUnlocked && !auth.isUnlocked) {
         rootNavigatorKey.currentState?.popUntil((route) => route.isFirst);
       }
@@ -491,6 +602,10 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
       _lastTimeoutMinutes = settings.autoLockMinutes;
       _wasUnlocked = auth.isUnlocked;
       _resetInactivityTimer();
+
+      if (lockStateChanged) {
+        NativeBridgeService.setVaultLockState(auth.isUnlocked);
+      }
 
       if (justUnlocked) {
         final ctx = rootNavigatorKey.currentContext;
@@ -501,17 +616,192 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
             }
           });
         }
+
+        final pendingQuick =
+            _pendingQuickSearchContext ?? NativeBridgeService.lastQuickSearchContext;
+        if (pendingQuick != null &&
+            pendingQuick.quickFillPending &&
+            !_quickSearchDialogOpen) {
+          if (_awaitingSplashCompletion) {
+            _deferredQuickSearch = true;
+          } else {
+            _pendingQuickSearchContext = null;
+            NativeBridgeService.consumeLastQuickSearchContext();
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                _dispatchQuickFillAfterUnlock(pendingQuick);
+              }
+            });
+          }
+        }
       }
     }
 
+    if (settings.isLoaded &&
+        auth.isUnlocked &&
+        !_hasTriggeredStartupUpdateCheck) {
+      _hasTriggeredStartupUpdateCheck = true;
+      final isFlutterTest = Platform.environment.containsKey('FLUTTER_TEST');
+      if ((!isFlutterTest ||
+              VaultLifecycleShell.debugStartupUpdateChecker != null) &&
+          settings.autoCheckUpdates &&
+          settings.shouldRunStartupUpdateCheck()) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            unawaited(runStartupUpdateCheckIfDue(settings));
+          }
+        });
+      }
+    }
+  }
+
+  @visibleForTesting
+  Future<void> restoreDesktopWindowStateIfNeeded(
+    SettingsProvider settings,
+  ) async {
+    if (!NativeBridgeService.isDesktopPlatform) return;
+    if (!settings.desktopWindowMaximized) return;
+    final alreadyMax = await NativeBridgeService.isWindowMaximized();
+    if (!alreadyMax) {
+      await NativeBridgeService.windowMaximize();
+    }
+  }
+
+  @visibleForTesting
+  Future<void> runStartupUpdateCheckIfDue(SettingsProvider settings) async {
+    if (_isCheckingStartupUpdate) return;
+    if (!settings.autoCheckUpdates || !settings.shouldRunStartupUpdateCheck()) {
+      return;
+    }
+    _isCheckingStartupUpdate = true;
+    try {
+      await settings.recordUpdateCheck();
+      final checker = VaultLifecycleShell.debugStartupUpdateChecker;
+      final info = checker != null
+          ? await checker()
+          : await UpdateService.checkForUpdate();
+      if (!mounted || info == null || !info.hasUpdate) return;
+      final navCtx = rootNavigatorKey.currentContext;
+      if (navCtx != null && navCtx.mounted) {
+        await UpdateDialog.show(navCtx, info);
+      }
+    } catch (e) {
+      debugPrint('Startup update check notice: $e');
+    } finally {
+      _isCheckingStartupUpdate = false;
+    }
+  }
+
+  Future<void> _dispatchQuickFillAfterUnlock(
+    QuickSearchContext pendingCtx,
+  ) async {
+    if (!mounted) return;
+    final auth = context.read<AuthProvider>();
+    final vault = context.read<VaultProvider>();
+    if (!auth.isUnlocked) return;
+
+    if (vault.isLoading) {
+      final completer = Completer<void>();
+      late VoidCallback listener;
+      listener = () {
+        if (!vault.isLoading && !completer.isCompleted) {
+          vault.removeListener(listener);
+          completer.complete();
+        }
+      };
+      vault.addListener(listener);
+      try {
+        await completer.future.timeout(const Duration(seconds: 5));
+      } catch (_) {
+        vault.removeListener(listener);
+      }
+    }
+
+    if (!mounted || !auth.isUnlocked) return;
+    final strongMatches =
+        QuickSearchDialog.findStrongContextMatches(vault.items, pendingCtx);
+    if (strongMatches.length == 1) {
+      await _performDirectQuickFill(strongMatches.first, pendingCtx);
+      return;
+    }
+
+    if (_quickSearchDialogOpen) return;
+    final navCtx = rootNavigatorKey.currentContext;
+    if (navCtx == null || !navCtx.mounted) return;
+    _quickSearchDialogOpen = true;
+    try {
+      await showDialog<void>(
+        context: navCtx,
+        builder: (_) => QuickSearchDialog(
+          quickSearchContext: pendingCtx,
+          autoFillSingleMatch: false,
+        ),
+      );
+    } finally {
+      _quickSearchDialogOpen = false;
+    }
+  }
+
+  Future<void> _performDirectQuickFill(
+    VaultItem item,
+    QuickSearchContext ctx,
+  ) async {
+    final otp = item.totpSecret.trim().isNotEmpty
+        ? (TotpService.generateCode(item.totpSecret) ?? '')
+        : '';
+    await NativeBridgeService.returnToPreviousApp(
+      quickFillPayload: {
+        if (item.username.isNotEmpty) 'username': item.username,
+        if (item.password.isNotEmpty) 'password': item.password,
+        if (item.totpSecret.trim().isNotEmpty)
+          'totpSecret': item.totpSecret.trim(),
+        if (otp.isNotEmpty) 'otpCode': otp,
+        if (ctx.packageName != null && ctx.packageName!.isNotEmpty)
+          'targetPackage': ctx.packageName!,
+        if (ctx.domain != null && ctx.domain!.isNotEmpty)
+          'targetDomain': ctx.domain!,
+      },
+    );
   }
 
   @override
   void dispose() {
+    if (widget.splashObserver?.onRouteReplaced == _handleRouteReplaced) {
+      widget.splashObserver?.onRouteReplaced = null;
+    }
     _inactivityTimer?.cancel();
+    _metricsDebounceTimer?.cancel();
+    NativeBridgeService.removeWindowMaximizedListener(_onWindowMaximizedChanged);
     WidgetsBinding.instance.removeObserver(this);
     _browserBridge?.stop();
     super.dispose();
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (!mounted) return;
+    if (!NativeBridgeService.isDesktopPlatform ||
+        Platform.environment.containsKey('FLUTTER_TEST')) {
+      return;
+    }
+    _metricsDebounceTimer?.cancel();
+    _metricsDebounceTimer = Timer(const Duration(milliseconds: 400), () {
+      if (!mounted) return;
+      final settings = context.read<SettingsProvider>();
+      if (!settings.isLoaded || settings.desktopWindowMaximized) return;
+      final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
+      if (view == null || view.devicePixelRatio <= 0) return;
+      final logicalSize = view.physicalSize / view.devicePixelRatio;
+      if (logicalSize.width >= 320 && logicalSize.height >= 480) {
+        unawaited(
+          settings.setDesktopWindowSize(
+            logicalSize.width,
+            logicalSize.height,
+          ),
+        );
+      }
+    });
   }
 
   void _handleNativeLockRequested() {
@@ -525,6 +815,10 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
     bool allowPostFrameRetry = true,
   }) async {
     if (!mounted || _quickSearchDialogOpen) return;
+    if (_awaitingSplashCompletion) {
+      _deferredQuickSearch = true;
+      return;
+    }
     final ctx = rootNavigatorKey.currentContext;
     if (ctx == null || !ctx.mounted) {
       if (allowPostFrameRetry && mounted && !Platform.environment.containsKey('FLUTTER_TEST')) {
@@ -536,14 +830,42 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
       }
       return;
     }
+
+    final auth = context.read<AuthProvider>();
+    final vault = context.read<VaultProvider>();
+    final quickCtx =
+        _pendingQuickSearchContext ?? NativeBridgeService.lastQuickSearchContext;
+
+    if (auth.isUnlocked &&
+        quickCtx != null &&
+        quickCtx.quickFillPending &&
+        !vault.isLoading) {
+      final strongMatches =
+          QuickSearchDialog.findStrongContextMatches(vault.items, quickCtx);
+      if (strongMatches.length == 1) {
+        _pendingQuickSearchContext = null;
+        NativeBridgeService.consumeLastQuickSearchContext();
+        await _performDirectQuickFill(strongMatches.first, quickCtx);
+        return;
+      }
+    }
+
     _quickSearchDialogOpen = true;
     try {
       await showDialog<void>(
         context: ctx,
-        builder: (_) => const QuickSearchDialog(),
+        builder: (_) => QuickSearchDialog(
+          quickSearchContext: quickCtx,
+          autoFillSingleMatch:
+              (quickCtx?.quickFillPending ?? false) && !auth.isUnlocked,
+        ),
       );
     } finally {
       _quickSearchDialogOpen = false;
+      if (mounted && context.read<AuthProvider>().isUnlocked) {
+        _pendingQuickSearchContext = null;
+        NativeBridgeService.consumeLastQuickSearchContext();
+      }
     }
   }
 

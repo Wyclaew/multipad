@@ -1104,8 +1104,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   title: Text(l10n.tr('Anahtar Türetme (KDF)', 'Key Derivation (KDF)')),
                   subtitle: Text(
                     auth.isArgon2idActive
-                        ? 'Argon2id (Bellek-sert / Aktif)'
-                        : 'PBKDF2-HMAC-SHA256 (Argon2id yükseltmesi mevcut)',
+                        ? l10n.tr(
+                            'Argon2id (Bellek-sert / Aktif)',
+                            'Argon2id (Memory-hard / Active)',
+                          )
+                        : l10n.tr(
+                            'PBKDF2-HMAC-SHA256 (Argon2id yükseltmesi mevcut)',
+                            'PBKDF2-HMAC-SHA256 (Argon2id upgrade available)',
+                          ),
                   ),
                   trailing: auth.isArgon2idActive
                       ? const Icon(Icons.verified, color: Colors.green)
@@ -1505,6 +1511,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ? vault.loadVault()
                       : _openCloudConnectDialog(auth, vault),
                 ),
+
+              SwitchListTile(
+                secondary: const Icon(Icons.auto_awesome_outlined),
+                title: Text(l10n.autoCheckUpdatesTitle),
+                subtitle: Text(l10n.autoCheckUpdatesSubtitle),
+                value: settings.autoCheckUpdates,
+                onChanged: settings.setAutoCheckUpdates,
+              ),
 
               ListTile(
                 leading: _checkingUpdate
@@ -1945,7 +1959,14 @@ class _BrowserBridgeCardState extends State<_BrowserBridgeCard> {
                           children: [
                             const Icon(Icons.travel_explore, color: Color(0xFFFF7139)),
                             const SizedBox(width: 8),
-                            Text(l10n.tr('Firefox Eklenti Yükleyici', 'Firefox Add-on Setup')),
+                            Expanded(
+                              child: Text(
+                                l10n.tr(
+                                  'Firefox Eklenti Yükleyici',
+                                  'Firefox Add-on Setup',
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                         content: Text(

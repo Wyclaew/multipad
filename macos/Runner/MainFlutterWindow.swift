@@ -8,6 +8,7 @@ class MainFlutterWindow: NSWindow {
     self.contentViewController = flutterViewController
     self.setFrame(windowFrame, display: true)
     self.title = "MultiPad"
+    self.minSize = NSSize(width: 400, height: 520)
 
     // Modern hidden title bar styling & full size content view
     self.titleVisibility = .hidden

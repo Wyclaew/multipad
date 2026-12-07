@@ -12,12 +12,30 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   private var trayEnabled: Bool = true
   private var globalHotkeyEnabled: Bool = true
   private var isExplicitQuit: Bool = false
+  private var lastReportedMaximized: Bool?
 
   private var hotKeyRef: EventHotKeyRef?
   private var eventHandlerRef: EventHandlerRef?
 
+  private func computeIsMaximized(_ window: NSWindow?) -> Bool {
+    guard let win = window else { return false }
+    return win.isZoomed || win.styleMask.contains(.fullScreen)
+  }
+
+  private func notifyWindowMaximizedChanged(_ window: NSWindow) {
+    let isMax = computeIsMaximized(window)
+    if lastReportedMaximized != isMax {
+      lastReportedMaximized = isMax
+      methodChannel?.invokeMethod(
+        "onWindowMaximizedChanged",
+        arguments: ["isMaximized": isMax]
+      )
+    }
+  }
+
   func attachMethodChannel(viewController: FlutterViewController, window: NSWindow) {
     self.attachedWindow = window
+    self.lastReportedMaximized = computeIsMaximized(window)
     if #available(macOS 12.0, *) {
       window.sharingType = .none
     }
@@ -91,16 +109,21 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
         result(true)
 
       case "isWindowMaximized":
-        let isZoomed = (self.attachedWindow ?? self.mainFlutterWindow)?.isZoomed ?? false
-        result(isZoomed)
+        let isMax = self.computeIsMaximized(self.attachedWindow ?? self.mainFlutterWindow)
+        result(isMax)
 
       case "windowStartDragging":
-        DispatchQueue.main.async {
+        let performDragBlock = {
           if let window = self.attachedWindow ?? self.mainFlutterWindow {
             if let event = NSApp.currentEvent {
               window.performDrag(with: event)
             }
           }
+        }
+        if Thread.isMainThread {
+          performDragBlock()
+        } else {
+          DispatchQueue.main.async(execute: performDragBlock)
         }
         result(true)
 
@@ -291,6 +314,24 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
       return false
     }
     return true
+  }
+
+  func windowDidResize(_ notification: Notification) {
+    if let window = notification.object as? NSWindow {
+      notifyWindowMaximizedChanged(window)
+    }
+  }
+
+  func windowDidEnterFullScreen(_ notification: Notification) {
+    if let window = notification.object as? NSWindow {
+      notifyWindowMaximizedChanged(window)
+    }
+  }
+
+  func windowDidExitFullScreen(_ notification: Notification) {
+    if let window = notification.object as? NSWindow {
+      notifyWindowMaximizedChanged(window)
+    }
   }
 
   override func applicationShouldHandleReopen(

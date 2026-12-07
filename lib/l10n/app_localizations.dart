@@ -20,6 +20,25 @@ class AppLocalizations {
 
   // Common labels
   String get appTitle => 'MultiPad';
+
+  // Splash Screen
+  String get splashTagline => tr(
+        'Sıfır-Bilgi Dijital Kasa & Kimlik Yöneticisi',
+        'Zero-Knowledge Digital Vault & Identity Manager',
+      );
+  String get splashStatusInit => tr(
+        'Kriptografik Bellek Başlatılıyor...',
+        'Initializing Cryptographic Memory...',
+      );
+  String get splashStatusKeystore => tr(
+        'Donanım Anahtarlığı Doğrulanıyor...',
+        'Verifying Hardware Keystore...',
+      );
+  String get splashStatusReady => tr(
+        'Sıfır-Bilgi Kasası Hazır',
+        'Zero-Knowledge Vault Ready',
+      );
+
   String get cancel => tr('İptal', 'Cancel');
   String get save => tr('Kaydet', 'Save');
   String get delete => tr('Sil', 'Delete');
@@ -76,6 +95,24 @@ class AppLocalizations {
       tr('Platform ve Sistem Özellikleri', 'Platform & Native Features');
   String get secData =>
       tr('Veri Yönetimi ve Güncellemeler', 'Data & Updates');
+
+  // M4 Localization additions
+  String get autoCheckUpdatesTitle => tr(
+        'Başlangıçta Otomatik Güncelleme Denetimi',
+        'Auto-Check Updates on Startup',
+      );
+  String get autoCheckUpdatesSubtitle => tr(
+        'Kasa açıldığında arka planda yeni sürümü sessizce kontrol eder',
+        'Silently checks for new releases after vault unlock',
+      );
+  String get attachFile => tr('Dosya / Belge Ekle', 'Attach File');
+  String get exportFile => tr('Dışa Aktar', 'Export');
+  String get hibpCheckLabel => tr('Sızıntı Kontrolü (HIBP)', 'Breach Check (HIBP)');
+  String get addPasskey => tr('Passkey Ekle', 'Add Passkey');
+  String get createBackupTitle =>
+      tr('Şifreli Yedek Oluştur (Dışa Aktar)', 'Create Encrypted Backup (Export)');
+  String get restoreBackupTitle =>
+      tr('Şifreli Yedeği Geri Yükle (İçe Aktar)', 'Restore Encrypted Backup (Import)');
 
   String copiedWithTimeout(String label, int timeoutSeconds) {
     if (timeoutSeconds <= 0) {
