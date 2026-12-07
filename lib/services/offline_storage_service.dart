@@ -52,6 +52,79 @@ class OfflineStorageService {
     });
   }
 
+  /// Loads a single locally cached encrypted item by [id] using primary key lookup.
+  static Future<Map<String, dynamic>?> loadLocalItemById(String id) async {
+    if (id.isEmpty) return null;
+    return _sync(() async {
+      final db = await DatabaseService.database;
+      final rows = await db.query(
+        'vault_items',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      return _rowToMap(rows.first);
+    });
+  }
+
+  /// Applies a batch of sync upserts, markSynced updates, and removals in a single SQLite transaction.
+  static Future<void> applySyncBatch({
+    List<({Map<String, dynamic> itemMap, bool dirty, String? baseHash})>
+        upserts = const [],
+    List<({String id, String baseHash})> markSynced = const [],
+    List<String> removeIds = const [],
+  }) async {
+    if (upserts.isEmpty && markSynced.isEmpty && removeIds.isEmpty) return;
+    return _sync(() async {
+      final db = await DatabaseService.database;
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+      await db.transaction((txn) async {
+        final batch = txn.batch();
+        for (final entry in upserts) {
+          final itemMap = entry.itemMap;
+          final id = itemMap['id']?.toString() ?? '';
+          if (id.isEmpty) continue;
+          batch.insert(
+            'vault_items',
+            {
+              'id': id,
+              'user_id': itemMap['user_id']?.toString(),
+              'item_type': itemMap['item_type']?.toString() ?? 'note',
+              'encrypted_payload':
+                  itemMap['encrypted_payload']?.toString() ?? '',
+              'iv': itemMap['iv']?.toString() ?? '',
+              'mac': itemMap['mac']?.toString() ?? '',
+              'is_deleted': (itemMap['is_deleted'] == true ||
+                      itemMap['is_deleted'] == 1)
+                  ? 1
+                  : 0,
+              'client_updated_at':
+                  itemMap['client_updated_at']?.toString() ?? nowIso,
+              'dirty': entry.dirty ? 1 : 0,
+              'base_hash': entry.baseHash,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+        for (final entry in markSynced) {
+          if (entry.id.isEmpty) continue;
+          batch.update(
+            'vault_items',
+            {'dirty': 0, 'base_hash': entry.baseHash},
+            where: 'id = ?',
+            whereArgs: [entry.id],
+          );
+        }
+        for (final id in removeIds) {
+          if (id.isEmpty) continue;
+          batch.delete('vault_items', where: 'id = ?', whereArgs: [id]);
+        }
+        await batch.commit(noResult: true);
+      });
+    });
+  }
+
   /// Saves or updates a single encrypted item in SQLite atomically.
   static Future<void> upsertLocalItem(
     Map<String, dynamic> itemMap, {
@@ -254,6 +327,43 @@ class OfflineStorageService {
         orderBy: 'created_at ASC',
       );
       return rows.map(_attachmentRowToMap).toList();
+    });
+  }
+
+  /// Loads attachment metadata only (omitting large ciphertext blobs) for lightweight sync diffing.
+  static Future<List<Map<String, dynamic>>> loadAllAttachmentMetadata({
+    bool includeDeleted = false,
+  }) async {
+    return _sync(() async {
+      final db = await DatabaseService.database;
+      final whereClause = includeDeleted ? '' : 'WHERE is_deleted = 0';
+      final rows = await db.rawQuery('''
+        SELECT id, user_id, item_id, file_name, mime_type, size_bytes, sha256,
+               is_deleted, dirty, created_at, updated_at,
+               CASE WHEN length(ciphertext) > 0 THEN 1 ELSE 0 END AS has_ciphertext
+        FROM vault_attachments
+        $whereClause
+        ORDER BY created_at ASC
+      ''');
+      return rows
+          .map(
+            (row) => {
+              'id': row['id'] as String,
+              if (row['user_id'] != null) 'user_id': row['user_id'] as String,
+              'item_id': row['item_id'] as String,
+              'file_name': row['file_name'] as String,
+              'mime_type': row['mime_type'] as String,
+              'size_bytes': (row['size_bytes'] as num?)?.toInt() ?? 0,
+              'sha256': row['sha256'] as String,
+              'is_deleted': (row['is_deleted'] as int? ?? 0) == 1,
+              'dirty': (row['dirty'] as int? ?? 0) == 1,
+              'created_at': row['created_at'] as String,
+              if (row['updated_at'] != null)
+                'updated_at': row['updated_at'] as String,
+              'has_ciphertext': (row['has_ciphertext'] as int? ?? 0) == 1,
+            },
+          )
+          .toList();
     });
   }
 

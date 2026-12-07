@@ -454,9 +454,9 @@ void main() {
       );
 
       await tester.pump();
-      expect(find.text('No 2FA Authenticator Codes Yet'), findsOneWidget);
+      expect(find.text('No 2FA codes yet'), findsOneWidget);
 
-      await tester.tap(find.text('Import from Other Apps'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Import 2FA'));
       await tester.pumpAndSettle();
 
       await tester.tap(find.text('Paste'));

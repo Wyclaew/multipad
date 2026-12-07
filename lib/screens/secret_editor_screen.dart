@@ -9,6 +9,217 @@ import '../widgets/custom_fields_editor.dart';
 import '../widgets/folder_selector.dart';
 import '../widgets/revision_history_sheet.dart';
 
+/// Custom [TextEditingController] that visually masks every non-newline
+/// UTF-16 code unit with `•` while preserving `\n` / `\r` byte-for-byte in
+/// multi-line [TextField]s (avoiding Flutter's singleLineFormatter newline
+/// stripping when `obscureText: true` / `maxLines: 1` is used).
+class MaskedSecretEditingController extends TextEditingController {
+  bool _obscured;
+
+  MaskedSecretEditingController({
+    super.text,
+    bool obscured = true,
+  }) : _obscured = obscured;
+
+  bool get obscured => _obscured;
+
+  set obscured(bool value) {
+    if (_obscured == value) return;
+    _obscured = value;
+    notifyListeners();
+  }
+
+  /// Replaces every UTF-16 code unit except `\n` and `\r` with `•`, keeping
+  /// string length identical to [input] so selection offsets remain exact.
+  static String maskPreservingNewlines(String input) {
+    if (input.isEmpty) return '';
+    final units = List<int>.filled(input.length, 0x2022); // '•'
+    for (int i = 0; i < input.length; i++) {
+      final cu = input.codeUnitAt(i);
+      if (cu == 0x0A || cu == 0x0D) {
+        units[i] = cu;
+      }
+    }
+    return String.fromCharCodes(units);
+  }
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    if (!_obscured) {
+      return super.buildTextSpan(
+        context: context,
+        style: style,
+        withComposing: withComposing,
+      );
+    }
+    return TextSpan(
+      style: style,
+      text: maskPreservingNewlines(value.text),
+    );
+  }
+}
+
+/// Silently detects the most likely secret subtype from a pasted or typed value.
+class SecretTypeDetector {
+  static const String general = 'Genel Gizli Bilgi';
+  static const String apiKey = 'API Anahtarı / Token';
+  static const String seedPhrase = 'Kurtarma İfadesi (Seed Phrase)';
+  static const String sshKey = 'SSH Özel Anahtarı';
+  static const String licenseKey = 'Lisans Kodu';
+  static const String databaseUrl = 'Veritabanı Bağlantısı';
+
+  static const List<String> allTypes = [
+    general,
+    apiKey,
+    seedPhrase,
+    sshKey,
+    licenseKey,
+    databaseUrl,
+  ];
+
+  static final RegExp _sshPublicPattern = RegExp(
+    r'^(ssh-rsa|ssh-ed25519|ssh-dss|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{16,}',
+  );
+
+  static final RegExp _dbUriPattern = RegExp(
+    r'^(postgres|postgresql|mysql|mariadb|mongodb(\+srv)?|redis|rediss|mssql|sqlserver|sqlite|amqp|amqps)://\S{4,}',
+    caseSensitive: false,
+  );
+
+  static final RegExp _jdbcPattern = RegExp(
+    r'^jdbc:[a-z0-9]+:',
+    caseSensitive: false,
+  );
+
+  static final RegExp _dbConnHost = RegExp(
+    r'(server|host|data source)\s*=',
+    caseSensitive: false,
+  );
+
+  static final RegExp _dbConnDb = RegExp(
+    r'(database|initial catalog|uid|user id)\s*=',
+    caseSensitive: false,
+  );
+
+  static final RegExp _seedNumberToken = RegExp(r'^\d+[.):\-]?$');
+  static final RegExp _seedNumberPrefix = RegExp(r'^\d+[.):\-]+');
+  static final RegExp _seedWordToken = RegExp(r'^[a-zA-Z]{3,12}$');
+
+  static final RegExp _licensePattern = RegExp(
+    r'^[A-Z0-9]{4,6}(?:-[A-Z0-9]{4,6}){2,5}$',
+  );
+
+  static final RegExp _jwtPattern = RegExp(
+    r'^eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$',
+  );
+
+  static final RegExp _knownApiKeyPattern = RegExp(
+    r'^(sk-[A-Za-z0-9_-]{10,}|sk_(live|test)_[A-Za-z0-9]{10,}|pk_(live|test)_[A-Za-z0-9]{10,}|rk_(live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{16,}|sb_(secret|publishable)_[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|xapp-[0-9A-Za-z-]{10,}|sbp_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{16,}|pypi-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|dop_v1_[A-Za-z0-9]{16,}|SG\.[A-Za-z0-9_-]{16,}|lin_api_[A-Za-z0-9]{16,}|xai-[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|pat_[A-Za-z0-9_-]{16,}|re_[A-Za-z0-9_]{16,}|Bearer\s+[A-Za-z0-9._-]{16,})$',
+  );
+
+  static final RegExp _genericTokenChars = RegExp(r'^[A-Za-z0-9_\-:.+/=]+$');
+
+  /// Returns a detected subtype from [allTypes], or `null` when not yet
+  /// confidently identifiable.
+  static String? detect(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+
+    // 1. SSH / PEM / PuTTY private or public keys
+    if (trimmed.contains('-----BEGIN') &&
+        (trimmed.contains('PRIVATE KEY') ||
+            trimmed.contains('PUBLIC KEY') ||
+            trimmed.contains('OPENSSH') ||
+            trimmed.contains('RSA') ||
+            trimmed.contains('PGP'))) {
+      return sshKey;
+    }
+    if (trimmed.startsWith('PuTTY-User-Key-File-') ||
+        _sshPublicPattern.hasMatch(trimmed)) {
+      return sshKey;
+    }
+
+    // 2. Database connection strings
+    if (_dbUriPattern.hasMatch(trimmed) ||
+        _jdbcPattern.hasMatch(trimmed) ||
+        (_dbConnHost.hasMatch(trimmed) && _dbConnDb.hasMatch(trimmed))) {
+      return databaseUrl;
+    }
+
+    // 3. Recovery / Seed phrases (12, 15, 18, 21, or 24 alpha words; supports space, newline, comma, semicolon, and numbered lists)
+    final rawTokens = trimmed
+        .split(RegExp(r'[\s,;]+'))
+        .where((t) => t.isNotEmpty)
+        .toList();
+    final words = <String>[];
+    for (final token in rawTokens) {
+      if (_seedNumberToken.hasMatch(token)) continue;
+      final cleaned = token.replaceFirst(_seedNumberPrefix, '');
+      if (cleaned.isNotEmpty) {
+        words.add(cleaned);
+      }
+    }
+    if ((words.length == 12 ||
+            words.length == 15 ||
+            words.length == 18 ||
+            words.length == 21 ||
+            words.length == 24) &&
+        words.every(_seedWordToken.hasMatch)) {
+      return seedPhrase;
+    }
+
+    // 4. License keys (e.g. XXXXX-XXXXX-XXXXX-XXXXX)
+    if (!trimmed.contains(RegExp(r'\s')) &&
+        _licensePattern.hasMatch(trimmed) &&
+        !trimmed.startsWith('AKIA') &&
+        !trimmed.startsWith('ASIA')) {
+      return licenseKey;
+    }
+
+    // 5. API Keys / JWT / Opaque tokens
+    if (_jwtPattern.hasMatch(trimmed) || _knownApiKeyPattern.hasMatch(trimmed)) {
+      return apiKey;
+    }
+    if (!trimmed.contains(RegExp(r'\s')) &&
+        !RegExp(r'^https?://', caseSensitive: false).hasMatch(trimmed) &&
+        trimmed.length >= 24 &&
+        _genericTokenChars.hasMatch(trimmed) &&
+        RegExp(r'[A-Za-z]').hasMatch(trimmed) &&
+        RegExp(r'[0-9]').hasMatch(trimmed)) {
+      return apiKey;
+    }
+
+    return null;
+  }
+
+  static String displayLabel(String canonical, AppLocalizations l10n) {
+    if (!l10n.isEnglish) {
+      if (canonical == seedPhrase) return 'Kurtarma İfadesi';
+      return canonical;
+    }
+    switch (canonical) {
+      case general:
+        return 'General Secret';
+      case apiKey:
+        return 'API Key / Token';
+      case seedPhrase:
+        return 'Recovery Phrase';
+      case sshKey:
+        return 'SSH Private Key';
+      case licenseKey:
+        return 'License Key';
+      case databaseUrl:
+        return 'Database Connection';
+      default:
+        return canonical;
+    }
+  }
+}
+
 class SecretEditorScreen extends StatefulWidget {
   final VaultItem? initialItem;
   final String? initialFolderId;
@@ -25,7 +236,7 @@ class SecretEditorScreen extends StatefulWidget {
 
 class _SecretEditorScreenState extends State<SecretEditorScreen> {
   late TextEditingController _titleController;
-  late TextEditingController _secretController;
+  late MaskedSecretEditingController _secretController;
   late TextEditingController _notesController;
   late TextEditingController _tagInputController;
   late String _secretType;
@@ -36,21 +247,16 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
 
   late bool _isFavorite;
   late bool _isPinned;
-  bool _obscureSecret = false;
+  late bool _obscureSecret;
+  late bool _autoDetectConsumed;
   bool _isSaving = false;
 
   late String _originalTitle;
   late String _originalSecret;
+  late String _originalSecretType;
   late String? _originalFolderId;
 
-  final List<String> _secretTypes = [
-    'Genel Gizli Bilgi',
-    'API Anahtarı / Token',
-    'Kurtarma İfadesi (Seed Phrase)',
-    'SSH Özel Anahtarı',
-    'Lisans Kodu',
-    'Veritabanı Bağlantısı',
-  ];
+  final List<String> _secretTypes = List<String>.from(SecretTypeDetector.allTypes);
 
   @override
   void initState() {
@@ -59,11 +265,24 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
     _originalTitle = item?.title ?? '';
     _originalSecret = item?.password ?? '';
 
+    bool initialObscured = true;
+    try {
+      initialObscured = context.read<SettingsProvider>().secretValueObscured;
+    } catch (_) {}
+    _obscureSecret = initialObscured;
+
+    // Auto-detection runs at most once, only for brand-new secrets.
+    _autoDetectConsumed = item != null;
+
     _titleController = TextEditingController(text: _originalTitle);
-    _secretController = TextEditingController(text: _originalSecret);
+    _secretController = MaskedSecretEditingController(
+      text: _originalSecret,
+      obscured: _obscureSecret,
+    );
     _notesController = TextEditingController(text: item?.content ?? '');
     _tagInputController = TextEditingController();
     _secretType = item?.secretType ?? _secretTypes.first;
+    _originalSecretType = _secretType;
     if (!_secretTypes.contains(_secretType)) {
       _secretTypes.add(_secretType);
     }
@@ -89,7 +308,30 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
   bool get _hasUnsavedChanges =>
       _titleController.text != _originalTitle ||
       _secretController.text != _originalSecret ||
+      (widget.initialItem != null && _secretType != _originalSecretType) ||
       _folderId != _originalFolderId;
+
+  void _toggleObscureSecret() {
+    final next = !_obscureSecret;
+    setState(() {
+      _obscureSecret = next;
+      _secretController.obscured = next;
+    });
+    try {
+      context.read<SettingsProvider>().setSecretValueObscured(next);
+    } catch (_) {}
+  }
+
+  void _handleSecretValueChanged(String value) {
+    if (_autoDetectConsumed) return;
+    final detected = SecretTypeDetector.detect(value);
+    if (detected != null) {
+      setState(() {
+        _secretType = detected;
+        _autoDetectConsumed = true;
+      });
+    }
+  }
 
   Future<void> _copySecret(String value, String label) async {
     final timeout = context.read<SettingsProvider>().clipboardTimeoutSeconds;
@@ -126,6 +368,7 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
     await vault.saveItem(updated);
     _originalTitle = _titleController.text;
     _originalSecret = _secretController.text;
+    _originalSecretType = _secretType;
     _originalFolderId = _folderId;
 
     if (mounted) {
@@ -148,22 +391,26 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
 
   Future<bool> _confirmDiscard() async {
     if (!_hasUnsavedChanges) return true;
+    final l10n = context.l10n;
     final res = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Kaydedilmemiş Değişiklikler'),
-        content: const Text(
-          'Gizli kayıt değişiklikleri kaydedilmedi. Çıkmak istediğinize emin misiniz?',
+        title: Text(l10n.tr('Kaydedilmemiş Değişiklikler', 'Unsaved Changes')),
+        content: Text(
+          l10n.tr(
+            'Değişiklikleri kaydetmeden çıkmak istiyor musunuz?',
+            'Discard unsaved changes?',
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Düzenlemeye Devam Et'),
+            child: Text(l10n.tr('Kal', 'Keep Editing')),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Kaydetmeden Çık'),
+            child: Text(l10n.tr('Çık', 'Discard')),
           ),
         ],
       ),
@@ -189,7 +436,7 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
         appBar: AppBar(
           title: Text(
             widget.initialItem == null
-                ? l10n.tr('Yeni Gizli Anahtar / Kod', 'New Secret Key')
+                ? l10n.tr('Yeni Gizli Anahtar', 'New Secret')
                 : l10n.tr('Gizli Kaydı Düzenle', 'Edit Secret'),
           ),
           actions: [
@@ -249,64 +496,108 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
               children: [
                 TextField(
                   controller: _titleController,
-                  decoration: const InputDecoration(
-                    labelText: 'Kayıt Başlığı (örn. OpenAI API Key, Ledger 24-Kelime)',
-                    prefixIcon: Icon(Icons.enhanced_encryption),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Başlık', 'Title'),
+                    prefixIcon: const Icon(Icons.enhanced_encryption),
                   ),
                 ),
-                const SizedBox(height: 12),
                 FolderSelector(
+                  padding: const EdgeInsets.only(top: 12),
                   selectedFolderId: _folderId,
                   onChanged: (v) => setState(() => _folderId = v),
                 ),
                 const SizedBox(height: 16),
                 DropdownButtonFormField<String>(
+                  key: ValueKey('secret_type_$_secretType'),
                   initialValue: _secretType,
-                  decoration: const InputDecoration(
-                    labelText: 'Gizli Bilgi Türü',
-                    prefixIcon: Icon(Icons.category_outlined),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Tür', 'Type'),
+                    prefixIcon: const Icon(Icons.category_outlined),
                   ),
                   items: _secretTypes
-                      .map((t) => DropdownMenuItem(value: t, child: Text(t)))
+                      .map(
+                        (t) => DropdownMenuItem(
+                          value: t,
+                          child: Text(SecretTypeDetector.displayLabel(t, l10n)),
+                        ),
+                      )
                       .toList(),
                   onChanged: (val) {
-                    if (val != null) setState(() => _secretType = val);
+                    if (val != null) {
+                      setState(() {
+                        _secretType = val;
+                        // User manual choice locks out any future auto-detection.
+                        _autoDetectConsumed = true;
+                      });
+                    }
                   },
                 ),
                 const SizedBox(height: 16),
-                TextField(
-                  controller: _secretController,
-                  maxLines: _obscureSecret ? 1 : 5,
-                  minLines: 1,
-                  obscureText: _obscureSecret,
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-                  decoration: InputDecoration(
-                    labelText: 'Gizli Değer / Anahtar / Token',
-                    alignLabelWithHint: true,
-                    suffixIcon: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          icon: Icon(
-                            _obscureSecret
-                                ? Icons.visibility
-                                : Icons.visibility_off,
+                Actions(
+                  actions: <Type, Action<Intent>>{
+                    if (_obscureSecret)
+                      CopySelectionTextIntent: DoNothingAction(),
+                  },
+                  child: TextField(
+                    key: const Key('secret_value_field'),
+                    controller: _secretController,
+                    maxLines: 5,
+                    minLines: 1,
+                    obscureText: false,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    enableIMEPersonalizedLearning: false,
+                    keyboardType: TextInputType.multiline,
+                    contextMenuBuilder: (ctx, editableTextState) {
+                      final items = editableTextState.contextMenuButtonItems;
+                      final filtered = _obscureSecret
+                          ? items
+                              .where(
+                                (item) =>
+                                    item.type != ContextMenuButtonType.copy &&
+                                    item.type != ContextMenuButtonType.cut,
+                              )
+                              .toList()
+                          : items;
+                      return AdaptiveTextSelectionToolbar.buttonItems(
+                        anchors: editableTextState.contextMenuAnchors,
+                        buttonItems: filtered,
+                      );
+                    },
+                    onChanged: _handleSecretValueChanged,
+                    style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Gizli Değer', 'Secret Value'),
+                      alignLabelWithHint: true,
+                      suffixIcon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            key: const Key('secret_visibility_toggle'),
+                            icon: Icon(
+                              _obscureSecret
+                                  ? Icons.visibility
+                                  : Icons.visibility_off,
+                            ),
+                            tooltip: _obscureSecret
+                                ? l10n.tr('Göster', 'Show')
+                                : l10n.tr('Gizle', 'Hide'),
+                            onPressed: _toggleObscureSecret,
                           ),
-                          onPressed: () =>
-                              setState(() => _obscureSecret = !_obscureSecret),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.copy),
-                          onPressed: () {
-                            if (_secretController.text.isNotEmpty) {
-                              _copySecret(
-                                _secretController.text,
-                                'Gizli anahtar',
-                              );
-                            }
-                          },
-                        ),
-                      ],
+                          IconButton(
+                            key: const Key('secret_secure_copy_btn'),
+                            icon: const Icon(Icons.copy),
+                            onPressed: () {
+                              if (_secretController.text.isNotEmpty) {
+                                _copySecret(
+                                  _secretController.text,
+                                  l10n.tr('Gizli anahtar', 'Secret'),
+                                );
+                              }
+                            },
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -327,10 +618,10 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
                       width: 150,
                       child: TextField(
                         controller: _tagInputController,
-                        decoration: const InputDecoration(
-                          hintText: '+ Etiket ekle',
+                        decoration: InputDecoration(
+                          hintText: l10n.tr('+ Etiket', '+ Tag'),
                           isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
+                          contentPadding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 8,
                           ),
@@ -344,8 +635,8 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
                 TextField(
                   controller: _notesController,
                   maxLines: 4,
-                  decoration: const InputDecoration(
-                    labelText: 'Açıklama / Kullanım Notları',
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Notlar', 'Notes'),
                     alignLabelWithHint: true,
                   ),
                 ),

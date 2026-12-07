@@ -1029,3 +1029,44 @@ class PendingQuickFillQueue(private val ttlMs: Long = PendingQuickFillPayload.DE
         pending = null
     }
 }
+
+/**
+ * Pure Kotlin policy gating AccessibilityService eventTypes for zero idle battery drain.
+ * - Idle / no valid pending Quick Fill payload -> eventTypes = 0
+ * - Active pending Quick Fill payload -> activeEventMask (WINDOW_STATE_CHANGED | WINDOW_CONTENT_CHANGED)
+ */
+class AccessibilityEventGate(
+    private val queue: PendingQuickFillQueue,
+    private val activeEventMask: Int,
+) {
+    @Volatile
+    private var currentEventTypes: Int = 0
+
+    fun getCurrentEventTypes(): Int = currentEventTypes
+
+    @Synchronized
+    fun computeDesiredEventTypes(nowMs: Long = System.currentTimeMillis()): Int {
+        return if (queue.peekValid(nowMs) != null) activeEventMask else 0
+    }
+
+    @Synchronized
+    fun sync(
+        nowMs: Long = System.currentTimeMillis(),
+        applyEventTypes: (Int) -> Unit,
+    ): Int {
+        val desired = computeDesiredEventTypes(nowMs)
+        if (currentEventTypes != desired) {
+            currentEventTypes = desired
+            applyEventTypes(desired)
+        }
+        return desired
+    }
+
+    @Synchronized
+    fun forceIdle(applyEventTypes: (Int) -> Unit) {
+        if (currentEventTypes != 0) {
+            currentEventTypes = 0
+            applyEventTypes(0)
+        }
+    }
+}

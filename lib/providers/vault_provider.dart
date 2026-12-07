@@ -13,6 +13,7 @@ import '../models/sync_conflict.dart';
 import '../models/vault_folder.dart';
 import '../models/vault_item.dart';
 import '../services/audit_service.dart';
+import '../services/brand_icon_service.dart';
 import '../services/browser_bridge_service.dart';
 import '../services/crypto_service.dart';
 import '../services/native_bridge_service.dart';
@@ -51,7 +52,7 @@ enum SyncMergeDecision {
 
 class VaultProvider with ChangeNotifier {
   final CryptoService _cryptoService = CryptoService();
-  final SupabaseService _supabaseService = SupabaseService();
+  final SupabaseService _supabaseService;
   final Uuid _uuid = const Uuid();
 
   List<int>? _masterKey;
@@ -68,19 +69,31 @@ class VaultProvider with ChangeNotifier {
   VaultSortOrder _sortOrder = VaultSortOrder.az;
   String? _selectedFolderId;
   bool _autofillEnabled = true;
+  bool _powerSavingMode = false;
+  bool _showWebsiteIcons = true;
 
   bool _isSelectionMode = false;
   final Set<String> _selectedItemIds = <String>{};
 
   RealtimeChannel? _subscription;
   RealtimeChannel? _attachmentSubscription;
+  RealtimeChannel? _deviceSubscription;
+  bool _isRealtimeSuspended = false;
+  Timer? _realtimeSuspendGraceTimer;
+  Duration realtimeSuspendGraceDuration = const Duration(seconds: 60);
+  Future<void> Function()? _onCheckDeviceRevocation;
+  Future<String?> Function()? _getLocalDeviceId;
+  Future<void> Function()? _onCurrentDeviceRevoked;
   bool _isOnlineSyncActive = false;
+  String? _lastCloudSyncedUserId;
+  bool _isDisposed = false;
 
   VaultProvider({
     bool isUnlocked = false,
     List<int>? masterKey,
     bool isDuressMode = false,
-  }) {
+    SupabaseService? supabaseService,
+  }) : _supabaseService = supabaseService ?? SupabaseService() {
     if (isUnlocked && masterKey != null) {
       syncAuthState(
         isUnlocked: true,
@@ -97,6 +110,9 @@ class VaultProvider with ChangeNotifier {
   VaultSortOrder get sortOrder => _sortOrder;
   String? get selectedFolderId => _selectedFolderId;
   bool get isOnlineSyncActive => _isOnlineSyncActive;
+  bool get powerSavingMode => _powerSavingMode;
+  bool get showWebsiteIcons => _showWebsiteIcons;
+  bool get isRealtimeSuspended => _isRealtimeSuspended;
   bool get isSelectionMode => _isSelectionMode;
   Set<String> get selectedItemIds => Set.unmodifiable(_selectedItemIds);
   List<SyncConflict> get conflicts => List.unmodifiable(_conflicts);
@@ -133,6 +149,94 @@ class VaultProvider with ChangeNotifier {
     if (_autofillEnabled == enabled) return;
     _autofillEnabled = enabled;
     syncAutofillIndex(enabled);
+  }
+
+  void setPowerSavingMode(bool enabled) {
+    if (_powerSavingMode == enabled) return;
+    _powerSavingMode = enabled;
+    BrandIconService.instance.setPowerSavingMode(enabled);
+  }
+
+  void setShowWebsiteIconsSetting(bool enabled) {
+    _showWebsiteIcons = enabled;
+  }
+
+  /// Registers callbacks bridging VaultProvider's Realtime/sync hooks with AuthProvider's
+  /// per-device revocation lifecycle.
+  void configureDeviceRevocationHooks({
+    Future<String?> Function()? getLocalDeviceId,
+    Future<void> Function()? onCheckDeviceRevocation,
+    Future<void> Function()? onCurrentDeviceRevoked,
+  }) {
+    _getLocalDeviceId = getLocalDeviceId;
+    _onCheckDeviceRevocation = onCheckDeviceRevocation;
+    _onCurrentDeviceRevoked = onCurrentDeviceRevoked;
+  }
+
+  /// Pauses Supabase Realtime channels when the app is hidden/backgrounded
+  /// (immediately in Power Saving Mode, or after [realtimeSuspendGraceDuration] otherwise),
+  /// and resumes channels + runs a light delta sync upon returning to foreground.
+  void handleAppVisibilityChanged(
+    bool isVisible, {
+    Duration? gracePeriodOverride,
+  }) {
+    if (_isDisposed) return;
+    if (isVisible) {
+      _realtimeSuspendGraceTimer?.cancel();
+      _realtimeSuspendGraceTimer = null;
+      if (_isRealtimeSuspended) {
+        _isRealtimeSuspended = false;
+        if (_isActive && !_isDuressMode) {
+          _subscribeToRealtime();
+          unawaited(loadVault());
+        }
+      }
+      return;
+    }
+
+    // Hidden / backgrounded
+    if (_isRealtimeSuspended) return;
+    final hasLiveRealtime = _subscription != null ||
+        _attachmentSubscription != null ||
+        _deviceSubscription != null;
+    if (!hasLiveRealtime && gracePeriodOverride == null) {
+      _suspendRealtimeChannels();
+      return;
+    }
+    final grace =
+        gracePeriodOverride ?? (_powerSavingMode ? Duration.zero : realtimeSuspendGraceDuration);
+    _realtimeSuspendGraceTimer?.cancel();
+    if (grace <= Duration.zero) {
+      _suspendRealtimeChannels();
+    } else {
+      _realtimeSuspendGraceTimer = Timer(grace, () {
+        _realtimeSuspendGraceTimer = null;
+        if (!_isDisposed) {
+          _suspendRealtimeChannels();
+        }
+      });
+    }
+  }
+
+  /// Cancels any pending background Realtime grace timer (e.g. when shell disposes).
+  void cancelPendingRealtimeSuspendTimer() {
+    _realtimeSuspendGraceTimer?.cancel();
+    _realtimeSuspendGraceTimer = null;
+  }
+
+  void _suspendRealtimeChannels() {
+    if (_isRealtimeSuspended) return;
+    _isRealtimeSuspended = true;
+    _unsubscribeRealtimeChannels();
+  }
+
+  void _unsubscribeRealtimeChannels() {
+    _subscription?.unsubscribe();
+    _subscription = null;
+    _attachmentSubscription?.unsubscribe();
+    _attachmentSubscription = null;
+    _deviceSubscription?.unsubscribe();
+    _deviceSubscription = null;
   }
 
   /// Pure 3-way sync reconciliation decision helper (used by SQLite/cloud sync & unit tests).
@@ -196,38 +300,67 @@ class VaultProvider with ChangeNotifier {
   }
 
   /// Called cleanly by ChangeNotifierProxyProvider when AuthProvider state changes.
+  /// Pass [deferNotify] = true when invoking from a ProxyProvider `update` callback
+  /// so `notifyListeners()` is never fired synchronously during widget build.
   void syncAuthState({
     required bool isUnlocked,
     required List<int>? masterKey,
     bool isDuressMode = false,
+    bool deferNotify = false,
   }) {
     if (isUnlocked && masterKey != null) {
       if (_isActive &&
           _isDuressMode == isDuressMode &&
           _masterKey != null &&
           _listEquals(_masterKey!, masterKey)) {
+        final currentUserId =
+            SupabaseService.isInitialized ? SupabaseService.currentUser?.id : null;
+        if (!_isDuressMode &&
+            currentUserId != null &&
+            currentUserId != _lastCloudSyncedUserId) {
+          _lastCloudSyncedUserId = currentUserId;
+          if (_subscription == null && !_isRealtimeSuspended) {
+            _subscribeToRealtime();
+          }
+          Future.microtask(() {
+            if (!_isDisposed && _isActive) {
+              loadVault();
+            }
+          });
+        }
         return;
       }
       CryptoService.wipe(_masterKey);
       _masterKey = List<int>.from(masterKey);
       _isActive = true;
       _isDuressMode = isDuressMode;
+      _lastCloudSyncedUserId = (!_isDuressMode && SupabaseService.isInitialized)
+          ? SupabaseService.currentUser?.id
+          : null;
       if (_isDuressMode) {
-        _subscription?.unsubscribe();
-        _subscription = null;
-        _attachmentSubscription?.unsubscribe();
-        _attachmentSubscription = null;
+        _realtimeSuspendGraceTimer?.cancel();
+        _realtimeSuspendGraceTimer = null;
+        _isRealtimeSuspended = false;
+        _unsubscribeRealtimeChannels();
         _isOnlineSyncActive = false;
         NativeBridgeService.clearAutofillIndex();
-      } else {
+      } else if (!_isRealtimeSuspended) {
         _subscribeToRealtime();
       }
-      loadVault();
+      if (deferNotify) {
+        Future.microtask(() {
+          if (!_isDisposed && _isActive) {
+            loadVault();
+          }
+        });
+      } else {
+        loadVault();
+      }
     } else {
       if (!_isActive && _masterKey == null && _items.isEmpty) return;
       _isActive = false;
       _isDuressMode = false;
-      wipe();
+      wipe(deferNotify: deferNotify);
     }
   }
 
@@ -263,7 +396,7 @@ class VaultProvider with ChangeNotifier {
   }
 
   /// Wipes all in-memory decrypted items, clears caches, and invokes OS memory pressure.
-  void wipe() {
+  void wipe({bool deferNotify = false}) {
     for (final item in _items) {
       item.wipeSecrets();
     }
@@ -275,11 +408,13 @@ class VaultProvider with ChangeNotifier {
     _selectedItemIds.clear();
     _isSelectionMode = false;
     _isOnlineSyncActive = false;
-    _subscription?.unsubscribe();
-    _subscription = null;
-    _attachmentSubscription?.unsubscribe();
-    _attachmentSubscription = null;
+    _lastCloudSyncedUserId = null;
+    _realtimeSuspendGraceTimer?.cancel();
+    _realtimeSuspendGraceTimer = null;
+    _isRealtimeSuspended = false;
+    _unsubscribeRealtimeChannels();
     invalidateAuditReport();
+    BrandIconService.instance.clearMemoryCache();
 
     // Clear decoded image memory buffers
     try {
@@ -292,7 +427,15 @@ class VaultProvider with ChangeNotifier {
       WidgetsBinding.instance.handleMemoryPressure();
     } catch (_) {}
 
-    notifyListeners();
+    if (deferNotify) {
+      Future.microtask(() {
+        if (!_isDisposed) {
+          notifyListeners();
+        }
+      });
+    } else if (!_isDisposed) {
+      notifyListeners();
+    }
   }
 
   @visibleForTesting
@@ -559,7 +702,7 @@ class VaultProvider with ChangeNotifier {
   // --- Load & 3-Way Sync ---
 
   Future<void> loadVault() async {
-    if (_masterKey == null) return;
+    if (_isDisposed || _masterKey == null) return;
     if (_isSyncingVault) {
       _reloadRequested = true;
       return;
@@ -567,7 +710,7 @@ class VaultProvider with ChangeNotifier {
 
     _isSyncingVault = true;
     _isLoading = true;
-    notifyListeners();
+    if (!_isDisposed) notifyListeners();
 
     try {
       if (_isDuressMode) {
@@ -604,6 +747,7 @@ class VaultProvider with ChangeNotifier {
       }
 
       // Instantly render local items to UI in Phase 1
+      if (_isDisposed || !_isActive) return;
       final initialLoaded = finalVisibleItems.values.toList();
       _sortItems(initialLoaded);
       _items = initialLoaded;
@@ -618,6 +762,10 @@ class VaultProvider with ChangeNotifier {
 
       if (SupabaseService.isInitialized && SupabaseService.currentUser != null) {
         try {
+          if (_onCheckDeviceRevocation != null) {
+            await _onCheckDeviceRevocation!();
+            if (_isDisposed || !_isActive) return;
+          }
           final remoteRows = await _supabaseService.fetchVaultItems();
           _isOnlineSyncActive = true;
 
@@ -653,115 +801,135 @@ class VaultProvider with ChangeNotifier {
           }
 
           final allIds = {...localById.keys, ...remoteById.keys};
+          final pendingUpserts =
+              <({Map<String, dynamic> itemMap, bool dirty, String? baseHash})>[];
+          final pendingMarkSynced = <({String id, String baseHash})>[];
+          final pendingRemoveIds = <String>[];
 
-          for (final id in allIds) {
-            final local = localById[id];
-            final remote = remoteById[id];
-            final localItem = localDecryptedById[id];
-            final remoteItem = remoteDecryptedById[id];
+          try {
+            for (final id in allIds) {
+              final local = localById[id];
+              final remote = remoteById[id];
+              final localItem = localDecryptedById[id];
+              final remoteItem = remoteDecryptedById[id];
 
-            if (local != null && remote == null) {
-              final localDirty = local['dirty'] == true;
-              final baseHash = local['base_hash'] as String?;
-              if (localDirty || baseHash == null) {
-                if (local['is_deleted'] == true) {
-                  await _supabaseService.deleteVaultItem(id);
-                  await OfflineStorageService.removeLocalItem(id);
-                  finalVisibleItems.remove(id);
-                } else {
-                  await _supabaseService.upsertVaultItem(local);
-                  final hash = localItem?.computeContentHash() ?? '';
-                  await OfflineStorageService.markItemSynced(id, hash);
-                  if (localItem != null && !localItem.isDeleted) {
-                    finalVisibleItems[id] = localItem;
-                  }
-                }
-              } else {
-                // Previously synced cleanly and hard-removed remotely
-                await OfflineStorageService.removeLocalItem(id);
-                finalVisibleItems.remove(id);
-              }
-            } else if (local == null && remote != null) {
-              final rHash = remoteItem?.computeContentHash() ?? '';
-              await OfflineStorageService.upsertLocalItem(
-                remote,
-                dirty: false,
-                baseHash: rHash,
-              );
-              if (remoteItem != null && !remoteItem.isDeleted) {
-                finalVisibleItems[id] = remoteItem;
-              }
-            } else if (local != null && remote != null) {
-              final localDirty = local['dirty'] == true;
-              final baseHash = local['base_hash'] as String?;
-              final localDeleted = local['is_deleted'] == true;
-              final remoteDeleted = remote['is_deleted'] == true;
-              final localHash = localItem?.computeContentHash();
-              final remoteHash = remoteItem?.computeContentHash();
-
-              final decision = reconcileThreeWay(
-                localDirty: localDirty,
-                baseHash: baseHash,
-                localHash: localHash,
-                remoteHash: remoteHash,
-                localDeleted: localDeleted,
-                remoteDeleted: remoteDeleted,
-              );
-
-              switch (decision) {
-                case SyncMergeDecision.useRemote:
-                case SyncMergeDecision.markCleanMatching:
-                  await OfflineStorageService.upsertLocalItem(
-                    remote,
-                    dirty: false,
-                    baseHash: remoteHash ?? '',
-                  );
-                  if (remoteItem != null) {
-                    if (remoteItem.isDeleted) {
-                      finalVisibleItems.remove(id);
-                    } else {
-                      finalVisibleItems[id] = remoteItem;
-                    }
-                  }
-                  break;
-                case SyncMergeDecision.pushLocal:
-                  if (localDeleted) {
+              if (local != null && remote == null) {
+                final localDirty = local['dirty'] == true;
+                final baseHash = local['base_hash'] as String?;
+                if (localDirty || baseHash == null) {
+                  if (local['is_deleted'] == true) {
                     await _supabaseService.deleteVaultItem(id);
-                    await OfflineStorageService.markItemSynced(
-                      id,
-                      localHash ?? '',
-                    );
+                    pendingRemoveIds.add(id);
                     finalVisibleItems.remove(id);
                   } else {
                     await _supabaseService.upsertVaultItem(local);
-                    await OfflineStorageService.markItemSynced(
-                      id,
-                      localHash ?? '',
-                    );
+                    final hash = localItem?.computeContentHash() ?? '';
+                    pendingMarkSynced.add((id: id, baseHash: hash));
                     if (localItem != null && !localItem.isDeleted) {
                       finalVisibleItems[id] = localItem;
                     }
                   }
-                  break;
-                case SyncMergeDecision.conflict:
-                  if (localItem != null && remoteItem != null) {
-                    detectedConflicts.add(
-                      SyncConflict(
-                        itemId: id,
-                        localItem: localItem,
-                        remoteItem: remoteItem,
-                      ),
-                    );
-                    // Preserve local draft visibly while awaiting resolution
-                    if (!localItem.isDeleted) {
-                      finalVisibleItems[id] = localItem;
+                } else {
+                  // Previously synced cleanly and hard-removed remotely
+                  pendingRemoveIds.add(id);
+                  finalVisibleItems.remove(id);
+                }
+              } else if (local == null && remote != null) {
+                final rHash = remoteItem?.computeContentHash() ?? '';
+                pendingUpserts.add((
+                  itemMap: remote,
+                  dirty: false,
+                  baseHash: rHash,
+                ));
+                if (remoteItem != null && !remoteItem.isDeleted) {
+                  finalVisibleItems[id] = remoteItem;
+                }
+              } else if (local != null && remote != null) {
+                final localDirty = local['dirty'] == true;
+                final baseHash = local['base_hash'] as String?;
+                final localDeleted = local['is_deleted'] == true;
+                final remoteDeleted = remote['is_deleted'] == true;
+                final localHash = localItem?.computeContentHash();
+                final remoteHash = remoteItem?.computeContentHash();
+
+                final decision = reconcileThreeWay(
+                  localDirty: localDirty,
+                  baseHash: baseHash,
+                  localHash: localHash,
+                  remoteHash: remoteHash,
+                  localDeleted: localDeleted,
+                  remoteDeleted: remoteDeleted,
+                );
+
+                switch (decision) {
+                  case SyncMergeDecision.useRemote:
+                  case SyncMergeDecision.markCleanMatching:
+                    // Skip redundant SQLite write when ciphertext & clean state already match
+                    final alreadyCleanAndSame = !localDirty &&
+                        local['encrypted_payload'] ==
+                            remote['encrypted_payload'] &&
+                        local['is_deleted'] == remote['is_deleted'] &&
+                        local['base_hash'] == (remoteHash ?? '');
+                    if (!alreadyCleanAndSame) {
+                      pendingUpserts.add((
+                        itemMap: remote,
+                        dirty: false,
+                        baseHash: remoteHash ?? '',
+                      ));
                     }
-                  } else if (remoteItem != null && !remoteItem.isDeleted) {
-                    finalVisibleItems[id] = remoteItem;
-                  }
-                  break;
+                    if (remoteItem != null) {
+                      if (remoteItem.isDeleted) {
+                        finalVisibleItems.remove(id);
+                      } else {
+                        finalVisibleItems[id] = remoteItem;
+                      }
+                    }
+                    break;
+                  case SyncMergeDecision.pushLocal:
+                    if (localDeleted) {
+                      await _supabaseService.deleteVaultItem(id);
+                      pendingMarkSynced.add((
+                        id: id,
+                        baseHash: localHash ?? '',
+                      ));
+                      finalVisibleItems.remove(id);
+                    } else {
+                      await _supabaseService.upsertVaultItem(local);
+                      pendingMarkSynced.add((
+                        id: id,
+                        baseHash: localHash ?? '',
+                      ));
+                      if (localItem != null && !localItem.isDeleted) {
+                        finalVisibleItems[id] = localItem;
+                      }
+                    }
+                    break;
+                  case SyncMergeDecision.conflict:
+                    if (localItem != null && remoteItem != null) {
+                      detectedConflicts.add(
+                        SyncConflict(
+                          itemId: id,
+                          localItem: localItem,
+                          remoteItem: remoteItem,
+                        ),
+                      );
+                      // Preserve local draft visibly while awaiting resolution
+                      if (!localItem.isDeleted) {
+                        finalVisibleItems[id] = localItem;
+                      }
+                    } else if (remoteItem != null && !remoteItem.isDeleted) {
+                      finalVisibleItems[id] = remoteItem;
+                    }
+                    break;
+                }
               }
             }
+          } finally {
+            await OfflineStorageService.applySyncBatch(
+              upserts: pendingUpserts,
+              markSynced: pendingMarkSynced,
+              removeIds: pendingRemoveIds,
+            );
           }
 
           final updatedLoaded = finalVisibleItems.values.toList();
@@ -783,23 +951,31 @@ class VaultProvider with ChangeNotifier {
     } finally {
       _isLoading = false;
       _isSyncingVault = false;
-      notifyListeners();
-      if (_reloadRequested) {
+      if (!_isDisposed) {
+        notifyListeners();
+      }
+      if (_reloadRequested && !_isDisposed) {
         _reloadRequested = false;
         Future.microtask(loadVault);
       }
     }
   }
 
-  Future<void> _syncAttachmentsWithCloud() async {
-    if (!SupabaseService.isInitialized ||
-        SupabaseService.currentUser == null ||
-        _isDuressMode) {
+  @visibleForTesting
+  Future<void> syncAttachmentsWithCloudForTesting() =>
+      _syncAttachmentsWithCloud(skipCloudGate: true);
+
+  Future<void> _syncAttachmentsWithCloud({bool skipCloudGate = false}) async {
+    if (!skipCloudGate &&
+        (!SupabaseService.isInitialized ||
+            SupabaseService.currentUser == null ||
+            _isDuressMode)) {
       return;
     }
     try {
-      final localRows =
-          await OfflineStorageService.loadAllAttachments(includeDeleted: true);
+      final localRows = await OfflineStorageService.loadAllAttachmentMetadata(
+        includeDeleted: true,
+      );
       final remoteRows = await _supabaseService.fetchVaultAttachments();
 
       final localById = <String, Map<String, dynamic>>{};
@@ -825,8 +1001,11 @@ class VaultProvider with ChangeNotifier {
           if (isDeleted) {
             await OfflineStorageService.deleteAttachment(id);
           } else if (isDirty) {
-            await _supabaseService.upsertVaultAttachment(local);
-            await OfflineStorageService.markAttachmentSynced(id);
+            final fullLocal = await OfflineStorageService.loadAttachmentById(id);
+            if (fullLocal != null) {
+              await _supabaseService.upsertVaultAttachment(fullLocal);
+              await OfflineStorageService.markAttachmentSynced(id);
+            }
           } else {
             await OfflineStorageService.deleteAttachment(id);
           }
@@ -834,7 +1013,13 @@ class VaultProvider with ChangeNotifier {
           final remoteDeleted =
               remote['is_deleted'] == true || remote['is_deleted'] == 1;
           if (!remoteDeleted) {
-            await OfflineStorageService.upsertAttachment(remote, dirty: false);
+            final fullRemote = await _ensureFullRemoteAttachment(remote);
+            if (fullRemote != null) {
+              await OfflineStorageService.upsertAttachment(
+                fullRemote,
+                dirty: false,
+              );
+            }
           }
         } else if (local != null && remote != null) {
           final localDirty = local['dirty'] == true || local['dirty'] == 1;
@@ -848,8 +1033,12 @@ class VaultProvider with ChangeNotifier {
               await _supabaseService.deleteVaultAttachment(id);
               await OfflineStorageService.deleteAttachment(id);
             } else {
-              await _supabaseService.upsertVaultAttachment(local);
-              await OfflineStorageService.markAttachmentSynced(id);
+              final fullLocal =
+                  await OfflineStorageService.loadAttachmentById(id);
+              if (fullLocal != null) {
+                await _supabaseService.upsertVaultAttachment(fullLocal);
+                await OfflineStorageService.markAttachmentSynced(id);
+              }
             }
           } else if (remoteDeleted) {
             await OfflineStorageService.deleteAttachment(id);
@@ -862,12 +1051,26 @@ class VaultProvider with ChangeNotifier {
                   remote['updated_at']?.toString() ?? '',
                 ) ??
                 DateTime.fromMillisecondsSinceEpoch(0);
-            if (remoteUpdated.isAfter(localUpdated) ||
-                local['ciphertext'] != remote['ciphertext']) {
-              await OfflineStorageService.upsertAttachment(
-                remote,
-                dirty: false,
-              );
+            final localHasCipher = local['has_ciphertext'] == true;
+            final shaChanged =
+                (local['sha256']?.toString() ?? '') !=
+                    (remote['sha256']?.toString() ?? '');
+            final sizeChanged =
+                ((local['size_bytes'] as num?)?.toInt() ?? 0) !=
+                    ((remote['size_bytes'] as num?)?.toInt() ?? 0);
+            final needsFullFetch = !localHasCipher ||
+                shaChanged ||
+                sizeChanged ||
+                remoteUpdated.isAfter(localUpdated);
+
+            if (needsFullFetch) {
+              final fullRemote = await _ensureFullRemoteAttachment(remote);
+              if (fullRemote != null) {
+                await OfflineStorageService.upsertAttachment(
+                  fullRemote,
+                  dirty: false,
+                );
+              }
             }
           }
         }
@@ -875,6 +1078,25 @@ class VaultProvider with ChangeNotifier {
     } catch (e) {
       debugPrint('Attachment cloud sync warning: $e');
     }
+  }
+
+  /// Ensures full attachment payload (`ciphertext`, `iv`, `mac`) is present, fetching by ID
+  /// from Supabase when [remoteRow] only carries lightweight sync metadata.
+  Future<Map<String, dynamic>?> _ensureFullRemoteAttachment(
+    Map<String, dynamic> remoteRow,
+  ) async {
+    final cipher = remoteRow['ciphertext']?.toString() ?? '';
+    final iv = remoteRow['iv']?.toString() ?? '';
+    final mac = remoteRow['mac']?.toString() ?? '';
+    if (cipher.isNotEmpty && iv.isNotEmpty && mac.isNotEmpty) {
+      return remoteRow;
+    }
+    final id = remoteRow['id']?.toString() ?? '';
+    if (id.isEmpty) return null;
+    final full = await _supabaseService.fetchVaultAttachmentById(id);
+    if (full == null) return null;
+    if (full['is_deleted'] == true || full['is_deleted'] == 1) return null;
+    return full;
   }
 
   Future<void> resolveConflict(
@@ -1057,9 +1279,9 @@ class VaultProvider with ChangeNotifier {
   }
 
   void _subscribeToRealtime() {
-    _subscription?.unsubscribe();
-    _attachmentSubscription?.unsubscribe();
-    if (!SupabaseService.isInitialized ||
+    _unsubscribeRealtimeChannels();
+    if (_isRealtimeSuspended ||
+        !SupabaseService.isInitialized ||
         SupabaseService.currentUser == null ||
         _isDuressMode) {
       return;
@@ -1073,11 +1295,7 @@ class VaultProvider with ChangeNotifier {
       final id = record['id'] as String;
       final isDeleted = record['is_deleted'] == true;
 
-      final localRows = await OfflineStorageService.loadLocalItems();
-      final localRow = localRows.cast<Map<String, dynamic>?>().firstWhere(
-            (r) => r?['id'] == id,
-            orElse: () => null,
-          );
+      final localRow = await OfflineStorageService.loadLocalItemById(id);
       final localDirty = localRow != null && localRow['dirty'] == true;
 
       if (isDeleted) {
@@ -1136,9 +1354,30 @@ class VaultProvider with ChangeNotifier {
       if (isDeleted) {
         await OfflineStorageService.deleteAttachment(id);
       } else {
-        await OfflineStorageService.upsertAttachment(record, dirty: false);
+        final full = await _ensureFullRemoteAttachment(record);
+        if (full != null) {
+          await OfflineStorageService.upsertAttachment(full, dirty: false);
+        }
       }
       notifyListeners();
+    });
+
+    _deviceSubscription =
+        _supabaseService.subscribeToDeviceChanges((payload) async {
+      if (!_isActive || _isDuressMode) return;
+      final record = payload.newRecord;
+      if (record.isEmpty) return;
+      final isRevoked =
+          record['is_revoked'] == true || record['is_revoked'] == 1;
+      if (!isRevoked) return;
+      final recordDeviceId = record['device_id']?.toString().trim() ?? '';
+      if (recordDeviceId.isEmpty) return;
+      final myDeviceId = await _getLocalDeviceId?.call();
+      if (myDeviceId != null &&
+          myDeviceId.isNotEmpty &&
+          myDeviceId == recordDeviceId) {
+        await _onCurrentDeviceRevoked?.call();
+      }
     });
   }
 
@@ -1296,6 +1535,14 @@ class VaultProvider with ChangeNotifier {
 
     await _persistItemEncrypted(itemToSave);
     await syncAutofillIndex(_autofillEnabled);
+    if (_showWebsiteIcons && !itemToSave.isDeleted && !itemToSave.isTrash) {
+      unawaited(
+        BrandIconService.instance.prefetchForItem(
+          itemToSave,
+          allowNetwork: !_powerSavingMode,
+        ),
+      );
+    }
   }
 
   /// Feature 13: Finds an existing credential matching captured domain / package and username.
@@ -1536,7 +1783,9 @@ class VaultProvider with ChangeNotifier {
   Future<Uint8List?> loadDecryptedAttachment(String attachmentId) async {
     if (_masterKey == null) return null;
     var row = await OfflineStorageService.loadAttachmentById(attachmentId);
-    if (row == null &&
+    final hasLocalCipher =
+        row != null && (row['ciphertext']?.toString().isNotEmpty ?? false);
+    if (!hasLocalCipher &&
         !_isDuressMode &&
         SupabaseService.isInitialized &&
         SupabaseService.currentUser != null) {
@@ -1884,8 +2133,11 @@ class VaultProvider with ChangeNotifier {
 
   @override
   void dispose() {
+    _isDisposed = true;
+    _realtimeSuspendGraceTimer?.cancel();
+    _realtimeSuspendGraceTimer = null;
     CryptoService.wipe(_masterKey);
-    _subscription?.unsubscribe();
+    _unsubscribeRealtimeChannels();
     super.dispose();
   }
 }

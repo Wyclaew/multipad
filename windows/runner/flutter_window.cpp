@@ -61,6 +61,7 @@ bool FlutterWindow::OnCreate() {
 
   SetupNativeMethodChannel();
   last_is_maximized_ = (::IsZoomed(GetHandle()) != FALSE);
+  last_is_visible_ = true;
   SyncDesktopShell(tray_enabled_, hotkey_enabled_);
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -232,6 +233,10 @@ void FlutterWindow::SyncDesktopShell(bool tray_enabled, bool hotkey_enabled) {
     EnsureTrayIcon();
   } else {
     RemoveTrayIcon();
+    HWND hwnd = GetHandle();
+    if (hwnd != nullptr && !::IsWindowVisible(hwnd)) {
+      BringWindowToFront();
+    }
   }
   SyncGlobalHotkey();
 }
@@ -303,6 +308,20 @@ void FlutterWindow::BringWindowToFront() {
     ShowWindow(hwnd, SW_SHOW);
   }
   SetForegroundWindow(hwnd);
+  NotifyWindowVisibilityChanged(true);
+}
+
+void FlutterWindow::NotifyWindowVisibilityChanged(bool is_visible) {
+  if (!method_channel_) return;
+  if (!last_is_visible_.has_value() || *last_is_visible_ != is_visible) {
+    last_is_visible_ = is_visible;
+    flutter::EncodableMap args;
+    args[flutter::EncodableValue("isVisible")] =
+        flutter::EncodableValue(is_visible);
+    method_channel_->InvokeMethod(
+        "onWindowVisibilityChanged",
+        std::make_unique<flutter::EncodableValue>(args));
+  }
 }
 
 void FlutterWindow::ShowTrayContextMenu(HWND window) {
@@ -377,6 +396,7 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_CLOSE:
       if (tray_enabled_ && !explicit_quit_) {
         ShowWindow(hwnd, SW_HIDE);
+        NotifyWindowVisibilityChanged(false);
         return 0;
       }
       break;

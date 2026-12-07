@@ -501,10 +501,9 @@ class _AuditScreenState extends State<AuditScreen> {
     final l10n = context.l10n;
     final vault = context.watch<VaultProvider>();
     final auth = context.watch<AuthProvider>();
-    final activeItems = vault.items.where((i) => !i.isDeleted).toList();
-    final report = AuditService.analyzeVault(
-      activeItems,
-      globalExpiryDays: auth.globalPasswordExpiryDays,
+    final activeItems = vault.items;
+    final report = vault.getAuditReport(
+      expiryDays: auth.globalPasswordExpiryDays,
     );
 
     final theme = Theme.of(context);
@@ -531,364 +530,415 @@ class _AuditScreenState extends State<AuditScreen> {
     ) ||
         breachedItems.isNotEmpty;
 
+    final metricItems = <({String label, int count, Color color})>[
+      (label: l10n.tr('Zayıf', 'Weak'), count: report.weakPasswordsCount, color: Colors.redAccent),
+      (label: l10n.tr('Tekrarlanan', 'Reused'), count: report.reusedPasswordsCount, color: Colors.orangeAccent),
+      (label: l10n.tr('2FA Yok', 'No 2FA'), count: report.missing2faCount, color: Colors.blueGrey),
+      (label: l10n.tr('Süresi Dolan', 'Expired'), count: report.expiredPasswordsCount, color: Colors.deepOrange),
+      (label: l10n.tr('Geçersiz Kart', 'Invalid Card'), count: report.invalidCardsCount, color: Colors.red),
+      (label: l10n.tr('Süresi Yaklaşan', 'Expiring'), count: report.expiringCardsCount, color: Colors.purpleAccent),
+      (label: l10n.tr('Web Riski', 'Web Risk'), count: report.phishingRiskCount, color: Colors.pinkAccent),
+    ].where((m) => m.count > 0).toList();
+
+    final cardShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(16),
+      side: BorderSide(
+        color: theme.colorScheme.outlineVariant.withValues(alpha: 0.45),
+      ),
+    );
+
     return Scaffold(
       appBar: AppBar(title: Text(l10n.audit)),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                children: [
-                  Row(
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 820),
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Card(
+                elevation: 0,
+                shape: cardShape,
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      SizedBox(
-                        width: 92,
-                        height: 92,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            CircularProgressIndicator(
-                              value: report.overallScore / 100.0,
-                              strokeWidth: 9,
-                              color: scoreColor,
-                              backgroundColor:
-                                  theme.colorScheme.surfaceContainerHighest,
-                            ),
-                            Center(
-                              child: Text(
-                                '${report.overallScore}',
-                                style: theme.textTheme.headlineMedium?.copyWith(
-                                  fontWeight: FontWeight.bold,
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 82,
+                            height: 82,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                CircularProgressIndicator(
+                                  value: report.overallScore / 100.0,
+                                  strokeWidth: 8,
+                                  strokeCap: StrokeCap.round,
                                   color: scoreColor,
+                                  backgroundColor:
+                                      theme.colorScheme.surfaceContainerHighest,
                                 ),
-                              ),
+                                Center(
+                                  child: Text(
+                                    '${report.overallScore}',
+                                    style: theme.textTheme.headlineSmall?.copyWith(
+                                      fontWeight: FontWeight.w800,
+                                      color: scoreColor,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                          ],
-                        ),
+                          ),
+                          const SizedBox(width: 18),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: scoreColor.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(20),
+                                  ),
+                                  child: Text(
+                                    statusText,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: scoreColor,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  l10n.tr('Güvenlik Skoru', 'Security Score'),
+                                  style: theme.textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  l10n.tr(
+                                    '${report.totalAccounts} kayıt tarandı',
+                                    '${report.totalAccounts} item(s) scanned',
+                                  ),
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 20),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                      const SizedBox(height: 14),
+                      if (metricItems.isEmpty)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.green.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.check_circle_outline,
+                                  size: 15,
+                                  color: Colors.green,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  l10n.tr(
+                                    'Tüm kontroller temiz',
+                                    'All checks clear',
+                                  ),
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: Colors.green,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      else
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
                           children: [
-                            Text(
-                              l10n.tr('Güvenlik Skoru', 'Security Score'),
-                              style: theme.textTheme.labelLarge,
-                            ),
-                            Text(
-                              statusText,
-                              style: theme.textTheme.titleLarge?.copyWith(
-                                fontWeight: FontWeight.bold,
-                                color: scoreColor,
+                            for (final m in metricItems)
+                              _MetricPill(
+                                label: m.label,
+                                count: m.count,
+                                color: m.color,
                               ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              l10n.tr(
-                                '${report.totalAccounts} hesap, kart ve kimlik belgesi tarandı.',
-                                'Scanned ${report.totalAccounts} account(s), cards & IDs.',
-                              ),
-                              style: theme.textTheme.bodySmall,
-                            ),
                           ],
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      _MetricPill(
-                        label: l10n.tr('Zayıf', 'Weak'),
-                        count: report.weakPasswordsCount,
-                        color: Colors.redAccent,
-                      ),
-                      _MetricPill(
-                        label: l10n.tr('Tekrarlanan', 'Reused'),
-                        count: report.reusedPasswordsCount,
-                        color: Colors.orangeAccent,
-                      ),
-                      _MetricPill(
-                        label: l10n.tr('2FA Eklenmemiş', 'No 2FA'),
-                        count: report.missing2faCount,
-                        color: Colors.blueGrey,
-                      ),
-                      _MetricPill(
-                        label: l10n.tr('Süresi Dolan', 'Expired'),
-                        count: report.expiredPasswordsCount,
-                        color: Colors.deepOrange,
-                      ),
-                      _MetricPill(
-                        label: l10n.tr('Geçersiz Kart', 'Invalid Card'),
-                        count: report.invalidCardsCount,
-                        color: Colors.red,
-                      ),
-                      _MetricPill(
-                        label: l10n.tr('Kart/Belge Süre', 'Expiring'),
-                        count: report.expiringCardsCount,
-                        color: Colors.purpleAccent,
-                      ),
-                      _MetricPill(
-                        label: l10n.tr('Phishing/HTTP', 'Phishing/HTTP'),
-                        count: report.phishingRiskCount,
-                        color: Colors.pinkAccent,
-                      ),
-                    ],
-                  ),
-                  if (hasRenewablePasswords) ...[
-                    const SizedBox(height: 16),
-                    SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        onPressed: () =>
-                            _openPasswordRenewalWizard(vault, report),
-                        icon: const Icon(Icons.auto_fix_high_rounded),
-                        label: Text(
-                          l10n.tr(
-                            'Tek Tıkla Şifre Yenileme Sihirbazını Başlat',
-                            'Launch 1-Click Password Renewal Wizard',
+                      if (hasRenewablePasswords) ...[
+                        const SizedBox(height: 14),
+                        FilledButton.icon(
+                          onPressed: () =>
+                              _openPasswordRenewalWizard(vault, report),
+                          icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+                          label: Text(
+                            l10n.tr('Şifreleri Yenile', 'Renew Passwords'),
                           ),
                         ),
-                      ),
-                    ),
-                  ],
-                ],
+                      ],
+                    ],
+                  ),
+                ),
               ),
-            ),
-          ),
 
-          const SizedBox(height: 12),
+              const SizedBox(height: 12),
 
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+              Card(
+                elevation: 0,
+                shape: cardShape,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Icon(
-                        Icons.security_update_warning,
-                        color: theme.colorScheme.primary,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          l10n.tr(
-                            'Veri Sızıntısı Taraması (HIBP k-Anonymity)',
-                            'Data Breach Scan (HIBP k-Anonymity)',
-                          ),
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    l10n.tr(
-                      'Parolalarınızın yalnızca SHA-1 özetinin ilk 5 karakteri HaveIBeenPwned servisine gönderilir; parolanız asla paylaşılmaz.',
-                      'Only the first 5 characters of your password SHA-1 hash are sent to HaveIBeenPwned; plaintext passwords never leave your device.',
-                    ),
-                    style: theme.textTheme.bodySmall,
-                  ),
-                  const SizedBox(height: 12),
-                  if (_isCheckingHibp) ...[
-                    LinearProgressIndicator(
-                      value: _hibpTotal > 0 ? _hibpProgress / _hibpTotal : null,
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      l10n.tr(
-                        'Taranıyor: $_hibpProgress / $_hibpTotal benzersiz parola...',
-                        'Scanning: $_hibpProgress / $_hibpTotal unique password(s)...',
-                      ),
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  ] else ...[
-                    FilledButton.tonalIcon(
-                      onPressed: report.totalAccounts > 0
-                          ? () => _runHibpCheck(activeItems)
-                          : null,
-                      icon: const Icon(Icons.search_rounded),
-                      label: Text(
-                        _hibpChecked
-                            ? l10n.tr('Tekrar Tara', 'Scan Again')
-                            : l10n.tr(
-                                'Sızıntı Taramasını Başlat',
-                                'Start Breach Scan',
-                              ),
-                      ),
-                    ),
-                    if (_hibpChecked) ...[
-                      const SizedBox(height: 10),
-                      if (_hibpNetworkErrors > 0)
-                        Text(
-                          l10n.tr(
-                            'Uyarı: $_hibpNetworkErrors sorgu ağ hatası nedeniyle tamamlanamadı.',
-                            'Warning: $_hibpNetworkErrors query(ies) failed due to network errors.',
-                          ),
-                          style: const TextStyle(
-                            color: Colors.orangeAccent,
-                            fontSize: 12,
-                          ),
-                        ),
-                      Text(
-                        breachedItems.isEmpty
-                            ? l10n.tr(
-                                'Harika! Bilinen veri sızıntılarında eşleşen parola bulunamadı.',
-                                'Great! No passwords matched known data breaches.',
-                              )
-                            : l10n.tr(
-                                'DİKKAT: ${breachedItems.length} hesabın parolası veri sızıntılarında tespit edildi!',
-                                'ALERT: ${breachedItems.length} account password(s) appeared in known data breaches!',
-                              ),
-                        style: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          color: breachedItems.isEmpty
-                              ? Colors.green
-                              : Colors.redAccent,
-                        ),
-                      ),
-                      ...breachedItems.map((item) {
-                        final count = _hibpResults[item.id]?.breachCount ?? 0;
-                        return ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(
-                            Icons.warning_amber_rounded,
-                            color: Colors.redAccent,
-                          ),
-                          title: Text(item.title),
-                          subtitle: Text(
-                            l10n.tr(
-                              'Sızıntılarda $count kez görüldü',
-                              'Seen $count time(s) in breaches',
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primaryContainer
+                                  .withValues(alpha: 0.6),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Icon(
+                              Icons.security_rounded,
+                              size: 18,
+                              color: theme.colorScheme.primary,
                             ),
                           ),
-                          trailing: TextButton(
-                            onPressed: () => _openItemEditor(item),
-                            child: Text(l10n.tr('Değiştir', 'Change')),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              l10n.hibpCheckLabel,
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
                           ),
-                        );
-                      }),
-                    ],
-                  ],
-                ],
-              ),
-            ),
-          ),
-
-          const SizedBox(height: 16),
-
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _FilterChipBtn(
-                  label: l10n.tr(
-                    'Tümü (${report.issues.length})',
-                    'All (${report.issues.length})',
-                  ),
-                  selected: _filter == _AuditFilter.all,
-                  onTap: () => setState(() => _filter = _AuditFilter.all),
-                ),
-                _FilterChipBtn(
-                  label: l10n.tr('Parola Sorunları', 'Passwords'),
-                  selected: _filter == _AuditFilter.passwords,
-                  onTap: () => setState(() => _filter = _AuditFilter.passwords),
-                ),
-                _FilterChipBtn(
-                  label: l10n.tr('Kart & Kimlik', 'Cards & IDs'),
-                  selected: _filter == _AuditFilter.cardsAndDocs,
-                  onTap: () =>
-                      setState(() => _filter = _AuditFilter.cardsAndDocs),
-                ),
-                _FilterChipBtn(
-                  label: l10n.tr('Phishing & HTTP', 'Phishing & HTTP'),
-                  selected: _filter == _AuditFilter.phishing,
-                  onTap: () => setState(() => _filter = _AuditFilter.phishing),
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 12),
-
-          if (filteredIssues.isEmpty)
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  children: [
-                    Icon(
-                      Icons.verified_user,
-                      size: 48,
-                      color: theme.colorScheme.primary,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      l10n.tr(
-                        'Bu kategoride güvenlik uyarısı bulunmuyor.',
-                        'No security warnings in this category.',
+                          if (!_isCheckingHibp)
+                            FilledButton.tonalIcon(
+                              onPressed: report.totalAccounts > 0
+                                  ? () => _runHibpCheck(activeItems)
+                                  : null,
+                              icon: const Icon(Icons.search_rounded, size: 16),
+                              label: Text(
+                                _hibpChecked
+                                    ? l10n.tr('Tekrar Tara', 'Rescan')
+                                    : l10n.tr('Tara', 'Scan'),
+                              ),
+                            ),
+                        ],
                       ),
-                      textAlign: TextAlign.center,
+                      if (_isCheckingHibp) ...[
+                        const SizedBox(height: 12),
+                        LinearProgressIndicator(
+                          value: _hibpTotal > 0 ? _hibpProgress / _hibpTotal : null,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '$_hibpProgress / $_hibpTotal',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ] else if (_hibpChecked) ...[
+                        const SizedBox(height: 10),
+                        if (_hibpNetworkErrors > 0)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(
+                              l10n.tr(
+                                '$_hibpNetworkErrors sorgu tamamlanamadı.',
+                                '$_hibpNetworkErrors query(ies) failed.',
+                              ),
+                              style: const TextStyle(
+                                color: Colors.orangeAccent,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                        Text(
+                          breachedItems.isEmpty
+                              ? l10n.tr(
+                                  'Sızıntı tespit edilmedi.',
+                                  'No breaches detected.',
+                                )
+                              : l10n.tr(
+                                  '${breachedItems.length} hesapta sızıntı tespit edildi!',
+                                  '${breachedItems.length} account(s) found in breaches!',
+                                ),
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: breachedItems.isEmpty
+                                ? Colors.green
+                                : Colors.redAccent,
+                          ),
+                        ),
+                        ...breachedItems.map((item) {
+                          final count = _hibpResults[item.id]?.breachCount ?? 0;
+                          return ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(
+                              Icons.warning_amber_rounded,
+                              color: Colors.redAccent,
+                            ),
+                            title: Text(item.title),
+                            subtitle: Text(
+                              l10n.tr(
+                                '$count kez görüldü',
+                                'Seen $count time(s)',
+                              ),
+                            ),
+                            trailing: TextButton(
+                              onPressed: () => _openItemEditor(item),
+                              child: Text(l10n.tr('Değiştir', 'Change')),
+                            ),
+                          );
+                        }),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: 14),
+
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    _FilterChipBtn(
+                      label: report.issues.isEmpty
+                          ? l10n.tr('Tümü', 'All')
+                          : l10n.tr(
+                              'Tümü (${report.issues.length})',
+                              'All (${report.issues.length})',
+                            ),
+                      selected: _filter == _AuditFilter.all,
+                      onTap: () => setState(() => _filter = _AuditFilter.all),
+                    ),
+                    _FilterChipBtn(
+                      label: l10n.tr('Parolalar', 'Passwords'),
+                      selected: _filter == _AuditFilter.passwords,
+                      onTap: () =>
+                          setState(() => _filter = _AuditFilter.passwords),
+                    ),
+                    _FilterChipBtn(
+                      label: l10n.tr('Kart & Kimlik', 'Cards & IDs'),
+                      selected: _filter == _AuditFilter.cardsAndDocs,
+                      onTap: () =>
+                          setState(() => _filter = _AuditFilter.cardsAndDocs),
+                    ),
+                    _FilterChipBtn(
+                      label: l10n.tr('Web', 'Web'),
+                      selected: _filter == _AuditFilter.phishing,
+                      onTap: () =>
+                          setState(() => _filter = _AuditFilter.phishing),
                     ),
                   ],
                 ),
               ),
-            )
-          else
-            ...filteredIssues.map((issue) {
-              VaultItem? matchingItem;
-              for (final i in activeItems) {
-                if (i.id == issue.itemId) {
-                  matchingItem = i;
-                  break;
-                }
-              }
 
-              final sevColor = issue.severity >= 3
-                  ? Colors.redAccent
-                  : (issue.severity == 2
-                        ? Colors.orangeAccent
-                        : Colors.amber);
+              const SizedBox(height: 12),
 
-              final icon = switch (issue.issueType) {
-                'phishing_risk' || 'insecure_http' => Icons.phishing_rounded,
-                'card_invalid' ||
-                'card_expired' ||
-                'card_expiring_soon' =>
-                  Icons.credit_card_off_rounded,
-                'identity_expiring' => Icons.badge_rounded,
-                'missing_2fa' => Icons.phonelink_lock_rounded,
-                _ => Icons.password_rounded,
-              };
-
-              return Card(
-                margin: const EdgeInsets.only(bottom: 8),
-                child: ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor: sevColor.withValues(alpha: 0.16),
-                    child: Icon(icon, color: sevColor, size: 20),
-                  ),
-                  title: Text(issue.title),
-                  subtitle: Text(issue.description),
-                  trailing: matchingItem == null
-                      ? null
-                      : FilledButton.tonal(
-                          onPressed: () => _openItemEditor(matchingItem!),
-                          child: Text(l10n.tr('Düzelt', 'Fix')),
+              if (filteredIssues.isEmpty)
+                Card(
+                  elevation: 0,
+                  shape: cardShape,
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      children: [
+                        Icon(
+                          Icons.verified_user_outlined,
+                          size: 40,
+                          color: theme.colorScheme.primary,
                         ),
-                ),
-              );
-            }),
-        ],
+                        const SizedBox(height: 10),
+                        Text(
+                          l10n.tr('Güvenlik uyarısı yok', 'No security warnings'),
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.titleSmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else
+                ...filteredIssues.map((issue) {
+                  VaultItem? matchingItem;
+                  for (final i in activeItems) {
+                    if (i.id == issue.itemId) {
+                      matchingItem = i;
+                      break;
+                    }
+                  }
+
+                  final sevColor = issue.severity >= 3
+                      ? Colors.redAccent
+                      : (issue.severity == 2
+                            ? Colors.orangeAccent
+                            : Colors.amber);
+
+                  final icon = switch (issue.issueType) {
+                    'phishing_risk' || 'insecure_http' => Icons.phishing_rounded,
+                    'card_invalid' ||
+                    'card_expired' ||
+                    'card_expiring_soon' =>
+                      Icons.credit_card_off_rounded,
+                    'identity_expiring' => Icons.badge_rounded,
+                    'missing_2fa' => Icons.phonelink_lock_rounded,
+                    _ => Icons.password_rounded,
+                  };
+
+                  return Card(
+                    elevation: 0,
+                    shape: cardShape,
+                    margin: const EdgeInsets.only(bottom: 8),
+                    child: ListTile(
+                      leading: CircleAvatar(
+                        radius: 18,
+                        backgroundColor: sevColor.withValues(alpha: 0.14),
+                        child: Icon(icon, color: sevColor, size: 19),
+                      ),
+                      title: Text(
+                        issue.title,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: Text(issue.description),
+                      trailing: matchingItem == null
+                          ? null
+                          : FilledButton.tonal(
+                              onPressed: () => _openItemEditor(matchingItem!),
+                              child: Text(l10n.tr('Düzelt', 'Fix')),
+                            ),
+                    ),
+                  );
+                }),
+            ],
+          ),
+        ),
       ),
     );
   }

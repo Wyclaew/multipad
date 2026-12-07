@@ -5,6 +5,7 @@ import '../l10n/app_localizations.dart';
 import '../models/vault_folder.dart';
 import '../models/vault_item.dart';
 import '../providers/auth_provider.dart';
+import '../providers/settings_provider.dart';
 import '../providers/vault_provider.dart';
 import '../widgets/credential_detail_pane.dart';
 import '../widgets/password_generator_dialog.dart';
@@ -37,6 +38,19 @@ class _HomeScreenState extends State<HomeScreen> {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   String? _selectedItemId;
   int _mobileNavIndex = 0;
+  double? _draggingSidebarWidth;
+  bool _isResizingSidebar = false;
+  bool _isHoveringResizeHandle = false;
+  double _fallbackSidebarWidth = SettingsProvider.defaultSidebarWidth;
+  bool _fallbackSidebarCollapsed = false;
+
+  SettingsProvider? _tryWatchSettings(BuildContext context) {
+    try {
+      return context.watch<SettingsProvider>();
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   void initState() {
@@ -152,10 +166,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 icon: Icons.description_outlined,
                 color: Colors.blueAccent,
                 title: l10n.tr('Güvenli Not', 'Secure Note'),
-                subtitle: l10n.tr(
-                  'Markdown, yapılacak listesi ve şifreli dosya ekleri',
-                  'Markdown, checklists & encrypted attachments',
-                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -167,11 +177,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _AddTile(
                 icon: Icons.vpn_key_outlined,
                 color: Colors.teal,
-                title: l10n.tr('Hesap & Parola', 'Login & Password'),
-                subtitle: l10n.tr(
-                  'Web sitesi, kullanıcı adı, parola ve 2FA TOTP',
-                  'Website, username, password & 2FA TOTP',
-                ),
+                title: l10n.tr('Hesap & Şifre', 'Login'),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -183,11 +189,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _AddTile(
                 icon: Icons.credit_card_outlined,
                 color: Colors.indigoAccent,
-                title: l10n.tr('Banka / Kredi Kartı', 'Payment Card'),
-                subtitle: l10n.tr(
-                  'Luhn doğrulama ve son kullanma takibi',
-                  'Luhn validation & expiry alerts',
-                ),
+                title: l10n.tr('Ödeme Kartı', 'Payment Card'),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -200,10 +202,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 icon: Icons.wifi_rounded,
                 color: Colors.cyan,
                 title: l10n.tr('Wi-Fi Ağı', 'Wi-Fi Network'),
-                subtitle: l10n.tr(
-                  'SSID, parola ve paylaşılabilir Wi-Fi QR kodu',
-                  'SSID, passphrase & shareable Wi-Fi QR code',
-                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -216,10 +214,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 icon: Icons.badge_outlined,
                 color: Colors.deepPurpleAccent,
                 title: l10n.tr('Kimlik / Pasaport', 'ID / Passport'),
-                subtitle: l10n.tr(
-                  'Belge numarası, geçerlilik tarihi ve şifreli belge taraması',
-                  'Document number, expiry & encrypted scan attachments',
-                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -232,10 +226,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 icon: Icons.workspace_premium_outlined,
                 color: Colors.amber.shade700,
                 title: l10n.tr('Yazılım Lisansı', 'Software License'),
-                subtitle: l10n.tr(
-                  'Ürün anahtarı, kayıtlı e-posta ve yenileme tarihi',
-                  'License key, registered email & renewal date',
-                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -247,11 +237,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _AddTile(
                 icon: Icons.key_outlined,
                 color: Colors.orangeAccent,
-                title: l10n.tr('Gizli Anahtar / API', 'API Key / Secret'),
-                subtitle: l10n.tr(
-                  'Token, kurtarma kelimesi veya gizli anahtar',
-                  'Token, recovery phrase or private key',
-                ),
+                title: l10n.tr('Gizli Anahtar', 'Secret Key'),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -264,10 +250,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 icon: Icons.account_balance_outlined,
                 color: Colors.blueGrey,
                 title: l10n.tr('Banka Hesabı', 'Bank Account'),
-                subtitle: l10n.tr(
-                  'IBAN (ISO 7064 mod-97), hesap no ve şube kodu',
-                  'IBAN (ISO 7064 mod-97), account number & branch',
-                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -280,10 +262,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 icon: Icons.dns_outlined,
                 color: Colors.purple,
                 title: l10n.tr('Sunucu / SSH', 'Server / SSH'),
-                subtitle: l10n.tr(
-                  'Host, IP, port, kullanıcı ve SSH anahtarı',
-                  'Host, IP, port, username & SSH private key',
-                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -296,10 +274,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 icon: Icons.storage_outlined,
                 color: Colors.brown,
                 title: l10n.tr('Veritabanı', 'Database'),
-                subtitle: l10n.tr(
-                  'PostgreSQL, MySQL, MongoDB bağlantı bilgileri',
-                  'PostgreSQL, MySQL, MongoDB connection details',
-                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -312,10 +286,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 icon: Icons.currency_bitcoin_rounded,
                 color: Colors.amber.shade800,
                 title: l10n.tr('Kripto Cüzdan', 'Crypto Wallet'),
-                subtitle: l10n.tr(
-                  'Mnemonic kurtarma kelimeleri ve cüzdan adresi',
-                  'Seed recovery phrase & wallet address',
-                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   _createNewItem(
@@ -327,14 +297,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _AddTile(
                 icon: Icons.phonelink_lock_rounded,
                 color: Colors.indigoAccent,
-                title: l10n.tr(
-                  '2FA Doğrulayıcı Kodu / Aktarım',
-                  '2FA Authenticator / Import',
-                ),
-                subtitle: l10n.tr(
-                  '30 sn TOTP kodu ekle veya Google Auth / Aegis / 2FAS aktar',
-                  'Add 30s TOTP code or migrate from Google Auth / Aegis / 2FAS',
-                ),
+                title: l10n.tr('2FA Kodu / Aktarım', '2FA Code / Import'),
                 onTap: () {
                   Navigator.pop(ctx);
                   Navigator.of(context).push(
@@ -458,7 +421,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           ? Theme.of(ctx).colorScheme.primary
                           : null,
                     ),
-                    title: Text(l10n.tr('Klasör Yok (Kök)', 'No Folder (Root)')),
+                    title: Text(l10n.tr('Klasör Yok', 'No Folder')),
                     onTap: () => setDlg(() => chosenId = null),
                   ),
                   ...vault.folders.map((f) {
@@ -564,6 +527,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildSidebarContent(
     VaultProvider vault, {
     required bool closeDrawerOnSelect,
+    VoidCallback? onToggleCollapse,
   }) {
     final l10n = context.l10n;
     final theme = Theme.of(context);
@@ -701,13 +665,32 @@ class _HomeScreenState extends State<HomeScreen> {
       padding: const EdgeInsets.symmetric(vertical: 8),
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-          child: Text(
-            l10n.tr('KASA KATEGORİLERİ', 'VAULT CATEGORIES'),
-            style: theme.textTheme.labelSmall?.copyWith(
-              letterSpacing: 0.8,
-              color: theme.colorScheme.outline,
-            ),
+          padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.tr('KASA KATEGORİLERİ', 'VAULT CATEGORIES'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    letterSpacing: 0.8,
+                    color: theme.colorScheme.outline,
+                  ),
+                ),
+              ),
+              if (onToggleCollapse != null)
+                IconButton(
+                  key: const Key('sidebar_collapse_toggle'),
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 18,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  tooltip: l10n.tr('Kenar çubuğunu daralt', 'Collapse sidebar'),
+                  icon: const Icon(Icons.chevron_left_rounded),
+                  onPressed: onToggleCollapse,
+                ),
+            ],
           ),
         ),
         _SidebarCategoryTile(
@@ -891,12 +874,203 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _buildCollapsedSidebarRail(
+    VaultProvider vault, {
+    required VoidCallback onToggleCollapse,
+  }) {
+    final l10n = context.l10n;
+    final theme = Theme.of(context);
+    final items = vault.items;
+
+    int countFor(VaultCategoryFilter f) {
+      switch (f) {
+        case VaultCategoryFilter.all:
+          return items.length;
+        case VaultCategoryFilter.notes:
+          return items.where((i) => i.type == VaultItemType.note).length;
+        case VaultCategoryFilter.credentials:
+          return items.where((i) => i.type == VaultItemType.credential).length;
+        case VaultCategoryFilter.cards:
+          return items.where((i) => i.type == VaultItemType.card).length;
+        case VaultCategoryFilter.secrets:
+          return items.where((i) => i.type == VaultItemType.secret).length;
+        case VaultCategoryFilter.wifi:
+          return items.where((i) => i.type == VaultItemType.wifi).length;
+        case VaultCategoryFilter.identity:
+          return items.where((i) => i.type == VaultItemType.identity).length;
+        case VaultCategoryFilter.license:
+          return items.where((i) => i.type == VaultItemType.license).length;
+        case VaultCategoryFilter.bankAccounts:
+          return items.where((i) => i.type == VaultItemType.bankAccount).length;
+        case VaultCategoryFilter.servers:
+          return items.where((i) => i.type == VaultItemType.server).length;
+        case VaultCategoryFilter.databases:
+          return items.where((i) => i.type == VaultItemType.database).length;
+        case VaultCategoryFilter.cryptoWallets:
+          return items.where((i) => i.type == VaultItemType.cryptoWallet).length;
+        case VaultCategoryFilter.favorites:
+          return items.where((i) => i.isFavorite).length;
+        case VaultCategoryFilter.trash:
+          return vault.trashItems.length;
+      }
+    }
+
+    Widget railBtn({
+      required IconData icon,
+      required String label,
+      int count = 0,
+      bool selected = false,
+      Color? iconColor,
+      required VoidCallback onTap,
+    }) {
+      final tooltipMsg = count > 0 ? '$label ($count)' : label;
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 8),
+        child: Tooltip(
+          message: tooltipMsg,
+          waitDuration: const Duration(milliseconds: 250),
+          child: Material(
+            color: selected
+                ? theme.colorScheme.primaryContainer.withValues(alpha: 0.7)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: onTap,
+              child: SizedBox(
+                width: 46,
+                height: 40,
+                child: Icon(
+                  icon,
+                  size: 20,
+                  color: selected
+                      ? theme.colorScheme.primary
+                      : (iconColor ?? theme.colorScheme.onSurfaceVariant),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final categories = <(VaultCategoryFilter, IconData, String)>[
+      (VaultCategoryFilter.all, Icons.all_inbox_outlined, l10n.catAll),
+      (VaultCategoryFilter.favorites, Icons.star_outline_rounded, l10n.catFavorites),
+      (VaultCategoryFilter.notes, Icons.description_outlined, l10n.catNotes),
+      (VaultCategoryFilter.credentials, Icons.vpn_key_outlined, l10n.catCredentials),
+      (VaultCategoryFilter.cards, Icons.credit_card_outlined, l10n.catCards),
+      (VaultCategoryFilter.wifi, Icons.wifi_rounded, l10n.catWifi),
+      (VaultCategoryFilter.identity, Icons.badge_outlined, l10n.catIdentity),
+      (VaultCategoryFilter.license, Icons.workspace_premium_outlined, l10n.catLicense),
+      (VaultCategoryFilter.secrets, Icons.key_outlined, l10n.catSecrets),
+      (VaultCategoryFilter.bankAccounts, Icons.account_balance_outlined, l10n.tr('Banka Hesapları', 'Bank Accounts')),
+      (VaultCategoryFilter.servers, Icons.dns_outlined, l10n.tr('Sunucular & SSH', 'Servers & SSH')),
+      (VaultCategoryFilter.databases, Icons.storage_outlined, l10n.tr('Veritabanları', 'Databases')),
+      (VaultCategoryFilter.cryptoWallets, Icons.currency_bitcoin_rounded, l10n.tr('Kripto Cüzdanlar', 'Crypto Wallets')),
+      (VaultCategoryFilter.trash, Icons.delete_outline, l10n.trash),
+    ];
+
+    return ListView(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      children: [
+        Center(
+          child: IconButton(
+            key: const Key('sidebar_collapse_toggle'),
+            tooltip: l10n.tr('Kenar çubuğunu genişlet', 'Expand sidebar'),
+            icon: const Icon(Icons.chevron_right_rounded),
+            onPressed: onToggleCollapse,
+          ),
+        ),
+        const Divider(height: 12),
+        for (final cat in categories)
+          railBtn(
+            icon: cat.$2,
+            label: cat.$3,
+            count: countFor(cat.$1),
+            selected: vault.currentCategory == cat.$1,
+            onTap: () => vault.setCategory(cat.$1),
+          ),
+        const Divider(height: 14),
+        railBtn(
+          icon: Icons.phonelink_lock_rounded,
+          label: l10n.authenticator,
+          iconColor: Colors.indigoAccent,
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const AuthenticatorScreen()),
+          ),
+        ),
+        railBtn(
+          icon: Icons.password_rounded,
+          label: l10n.tr('Parola Üretici', 'Password Generator'),
+          iconColor: Colors.teal,
+          onTap: () => PasswordGeneratorDialog.show(context),
+        ),
+        if (vault.folders.isNotEmpty) ...[
+          const Divider(height: 14),
+          railBtn(
+            icon: Icons.folder_special_outlined,
+            label: l10n.allFolders,
+            selected: vault.selectedFolderId == null,
+            onTap: () => vault.setSelectedFolder(null),
+          ),
+          for (final folder in vault.folders)
+            railBtn(
+              icon: vault.selectedFolderId == folder.id
+                  ? Icons.folder_open
+                  : Icons.folder_outlined,
+              label: folder.name,
+              selected: vault.selectedFolderId == folder.id,
+              onTap: () => vault.setSelectedFolder(folder.id),
+            ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final auth = context.watch<AuthProvider>();
     final vault = context.watch<VaultProvider>();
+    final settings = _tryWatchSettings(context);
     final theme = Theme.of(context);
+    final bool isSidebarCollapsed =
+        settings?.sidebarCollapsed ?? _fallbackSidebarCollapsed;
+    final double savedSidebarWidth =
+        settings?.sidebarWidth ?? _fallbackSidebarWidth;
+    final double expandedSidebarWidth =
+        (_draggingSidebarWidth ?? savedSidebarWidth)
+            .clamp(
+              SettingsProvider.minSidebarWidth,
+              SettingsProvider.maxSidebarWidth,
+            )
+            .toDouble();
+    final double effectiveSidebarWidth = isSidebarCollapsed
+        ? SettingsProvider.collapsedSidebarWidth
+        : expandedSidebarWidth;
+
+    void handleToggleSidebarCollapsed() {
+      if (settings != null) {
+        settings.toggleSidebarCollapsed();
+      } else {
+        setState(() => _fallbackSidebarCollapsed = !_fallbackSidebarCollapsed);
+      }
+    }
+
+    void handleCommitSidebarWidth(double width) {
+      final clamped = width
+          .clamp(
+            SettingsProvider.minSidebarWidth,
+            SettingsProvider.maxSidebarWidth,
+          )
+          .toDouble();
+      if (settings != null) {
+        settings.setSidebarWidth(clamped);
+      } else {
+        _fallbackSidebarWidth = clamped;
+      }
+    }
 
     final auditReport = vault.getAuditReport(
       expiryDays: auth.globalPasswordExpiryDays,
@@ -1087,20 +1261,6 @@ class _HomeScreenState extends State<HomeScreen> {
                         builder: (_) => const QuickSearchDialog(),
                       ),
                     ),
-                    if (vault.isOnlineSyncActive)
-                      IconButton(
-                        tooltip: l10n.tr('Senkronize Et', 'Sync Now'),
-                        icon: vault.isLoading
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(Icons.sync_rounded),
-                        onPressed: vault.isLoading ? null : vault.loadVault,
-                      ),
                     if (isWide)
                       IconButton(
                         tooltip: l10n.audit,
@@ -1114,8 +1274,14 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                     PopupMenuButton<String>(
+                      key: const Key('home_more_menu'),
                       onSelected: (value) {
                         switch (value) {
+                          case 'sync':
+                            if (!vault.isLoading) {
+                              vault.loadVault();
+                            }
+                            break;
                           case 'import':
                             Navigator.of(context).push(
                               MaterialPageRoute(
@@ -1143,6 +1309,28 @@ class _HomeScreenState extends State<HomeScreen> {
                         }
                       },
                       itemBuilder: (_) => [
+                        if (vault.isOnlineSyncActive)
+                          PopupMenuItem(
+                            key: const Key('home_menu_sync'),
+                            value: 'sync',
+                            enabled: !vault.isLoading,
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: vault.isLoading
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.sync_rounded),
+                              title: Text(
+                                l10n.tr('Senkronize Et', 'Sync Now'),
+                              ),
+                            ),
+                          ),
                         PopupMenuItem(
                           value: 'import',
                           child: ListTile(
@@ -1159,7 +1347,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             contentPadding: EdgeInsets.zero,
                             leading: const Icon(Icons.delete_outline),
                             title: Text(
-                              '${l10n.trash} (${vault.trashItems.length})',
+                              vault.trashItems.isEmpty
+                                  ? l10n.trash
+                                  : '${l10n.trash} (${vault.trashItems.length})',
                             ),
                           ),
                         ),
@@ -1199,8 +1389,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                       content: Text(
                         l10n.tr(
-                          '${vault.conflicts.length} senkronizasyon çakışması bulundu. Veri kaybını önlemek için inceleyin.',
-                          '${vault.conflicts.length} sync conflict(s) detected. Review to avoid losing edits.',
+                          '${vault.conflicts.length} senkronizasyon çakışması.',
+                          '${vault.conflicts.length} sync conflict(s).',
                         ),
                       ),
                       actions: [
@@ -1395,6 +1585,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
 
+                  if (vault.isLoading && filtered.isNotEmpty)
+                    const LinearProgressIndicator(minHeight: 2),
                   Expanded(
                     child: vault.isLoading && filtered.isEmpty
                         ? const Center(child: CircularProgressIndicator())
@@ -1413,16 +1605,16 @@ class _HomeScreenState extends State<HomeScreen> {
                                       const SizedBox(height: 12),
                                       Text(
                                         l10n.tr(
-                                          'Bu görünümde henüz öğe yok.',
-                                          'No items in this view yet.',
+                                          'Henüz öğe yok',
+                                          'No items yet',
                                         ),
                                         style: theme.textTheme.titleMedium,
                                       ),
                                       const SizedBox(height: 6),
                                       Text(
                                         l10n.tr(
-                                          'Sağ alttaki + düğmesiyle yeni not, parola, Wi-Fi veya kimlik ekleyin.',
-                                          'Tap + below to add a note, password, Wi-Fi or ID card.',
+                                          'Yeni öğe eklemek için + butonuna dokunun.',
+                                          'Tap + to add an item.',
                                         ),
                                         textAlign: TextAlign.center,
                                         style: theme.textTheme.bodySmall,
@@ -1468,26 +1660,114 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               );
 
+              final double listPaneWidth =
+                  (constraints.maxWidth - effectiveSidebarWidth < 680)
+                      ? 280.0
+                      : 340.0;
+
               return Row(
                 children: [
                   if (isWide)
-                    Container(
-                      width: 256,
-                      decoration: BoxDecoration(
-                        border: Border(
-                          right: BorderSide(
-                            color: theme.colorScheme.outlineVariant,
+                    SizedBox(
+                      key: const Key('vault_sidebar_container'),
+                      width: effectiveSidebarWidth,
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: isSidebarCollapsed
+                                ? _buildCollapsedSidebarRail(
+                                    vault,
+                                    onToggleCollapse:
+                                        handleToggleSidebarCollapsed,
+                                  )
+                                : _buildSidebarContent(
+                                    vault,
+                                    closeDrawerOnSelect: false,
+                                    onToggleCollapse:
+                                        handleToggleSidebarCollapsed,
+                                  ),
                           ),
-                        ),
-                      ),
-                      child: _buildSidebarContent(
-                        vault,
-                        closeDrawerOnSelect: false,
+                          if (isSidebarCollapsed)
+                            VerticalDivider(
+                              width: 1,
+                              thickness: 1,
+                              color: theme.colorScheme.outlineVariant,
+                            )
+                          else
+                            MouseRegion(
+                              cursor: SystemMouseCursors.resizeColumn,
+                              onEnter: (_) => setState(
+                                () => _isHoveringResizeHandle = true,
+                              ),
+                              onExit: (_) => setState(
+                                () => _isHoveringResizeHandle = false,
+                              ),
+                              child: GestureDetector(
+                                key: const Key('sidebar_resize_handle'),
+                                behavior: HitTestBehavior.translucent,
+                                onHorizontalDragStart: (_) {
+                                  setState(() {
+                                    _isResizingSidebar = true;
+                                    _draggingSidebarWidth = savedSidebarWidth;
+                                  });
+                                },
+                                onHorizontalDragUpdate: (details) {
+                                  setState(() {
+                                    final next = (_draggingSidebarWidth ??
+                                            savedSidebarWidth) +
+                                        details.delta.dx;
+                                    _draggingSidebarWidth = next
+                                        .clamp(
+                                          SettingsProvider.minSidebarWidth,
+                                          SettingsProvider.maxSidebarWidth,
+                                        )
+                                        .toDouble();
+                                  });
+                                },
+                                onHorizontalDragEnd: (_) {
+                                  final committed = _draggingSidebarWidth ??
+                                      savedSidebarWidth;
+                                  setState(() {
+                                    _isResizingSidebar = false;
+                                    _draggingSidebarWidth = null;
+                                  });
+                                  handleCommitSidebarWidth(committed);
+                                },
+                                onDoubleTap: () {
+                                  setState(() {
+                                    _isResizingSidebar = false;
+                                    _draggingSidebarWidth = null;
+                                  });
+                                  handleCommitSidebarWidth(
+                                    SettingsProvider.defaultSidebarWidth,
+                                  );
+                                },
+                                child: SizedBox(
+                                  width: 8,
+                                  child: Center(
+                                    child: AnimatedContainer(
+                                      duration:
+                                          const Duration(milliseconds: 120),
+                                      width: (_isResizingSidebar ||
+                                              _isHoveringResizeHandle)
+                                          ? 3
+                                          : 1,
+                                      color: (_isResizingSidebar ||
+                                              _isHoveringResizeHandle)
+                                          ? theme.colorScheme.primary
+                                              .withValues(alpha: 0.7)
+                                          : theme.colorScheme.outlineVariant,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                   is3Pane
                       ? Container(
-                          width: 340,
+                          width: listPaneWidth,
                           decoration: BoxDecoration(
                             border: Border(
                               right: BorderSide(
@@ -1631,26 +1911,26 @@ class _AddTile extends StatelessWidget {
   final IconData icon;
   final Color color;
   final String title;
-  final String subtitle;
   final VoidCallback onTap;
 
   const _AddTile({
     required this.icon,
     required this.color,
     required this.title,
-    required this.subtitle,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
     return ListTile(
+      dense: true,
+      visualDensity: VisualDensity.compact,
       leading: CircleAvatar(
-        backgroundColor: color.withValues(alpha: 0.16),
-        child: Icon(icon, color: color),
+        radius: 18,
+        backgroundColor: color.withValues(alpha: 0.14),
+        child: Icon(icon, color: color, size: 19),
       ),
-      title: Text(title),
-      subtitle: Text(subtitle),
+      title: Text(title, style: const TextStyle(fontWeight: FontWeight.w500)),
       onTap: onTap,
     );
   }

@@ -5,14 +5,17 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import '../constants.dart';
+import '../l10n/app_localizations.dart';
 import '../models/vault_item.dart';
 import '../providers/auth_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/vault_provider.dart';
+import '../screens/secret_editor_screen.dart';
 import '../services/audit_service.dart';
 import '../services/clipboard_service.dart';
 import '../services/totp_service.dart';
 import '../services/totp_ticker_service.dart';
+import 'vault_item_icon.dart';
 
 class VaultItemCard extends StatefulWidget {
   final VaultItem item;
@@ -296,7 +299,7 @@ class _VaultItemCardState extends State<VaultItemCard> {
           : 'Kart';
       subtitle = '${item.cardHolder.isNotEmpty ? "${item.cardHolder} • " : ""}$brand $last4';
     } else if (item.type == VaultItemType.secret) {
-      subtitle = item.secretType;
+      subtitle = SecretTypeDetector.displayLabel(item.secretType, context.l10n);
     } else if (item.type == VaultItemType.wifi) {
       subtitle = 'SSID: ${item.wifiSsid} (${item.wifiSecurity})';
     } else if (item.type == VaultItemType.identity) {
@@ -353,14 +356,12 @@ class _VaultItemCardState extends State<VaultItemCard> {
                         ),
                       )
                     else
-                      Container(
-                        width: 42,
-                        height: 42,
-                        decoration: BoxDecoration(
-                          color: typeColor.withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Icon(icon, color: typeColor, size: 22),
+                      VaultItemIcon(
+                        item: item,
+                        size: 42,
+                        borderRadius: 10,
+                        fallbackIcon: icon,
+                        fallbackColor: typeColor,
                       ),
                     const SizedBox(width: 12),
                     Expanded(

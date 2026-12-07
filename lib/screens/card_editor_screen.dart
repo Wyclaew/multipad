@@ -254,22 +254,22 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
               children: [
                 TextField(
                   controller: _titleController,
-                  decoration: const InputDecoration(
-                    labelText: 'Kart Adı (örn. Garanti Bonus, Enpara)',
-                    prefixIcon: Icon(Icons.credit_card),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Kart Adı', 'Card Name'),
+                    prefixIcon: const Icon(Icons.credit_card),
                   ),
                 ),
-                const SizedBox(height: 12),
                 FolderSelector(
+                  padding: const EdgeInsets.only(top: 12),
                   selectedFolderId: _folderId,
                   onChanged: (v) => setState(() => _folderId = v),
                 ),
                 const SizedBox(height: 16),
                 TextField(
                   controller: _holderController,
-                  decoration: const InputDecoration(
-                    labelText: 'Kart Üzerindeki İsim',
-                    prefixIcon: Icon(Icons.person_outline),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Kart Sahibi', 'Cardholder'),
+                    prefixIcon: const Icon(Icons.person_outline),
                   ),
                 ),
                 const SizedBox(height: 16),
@@ -279,7 +279,7 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
                   obscureText: _obscureNumber,
                   onChanged: (_) => setState(() {}),
                   decoration: InputDecoration(
-                    labelText: 'Kart Numarası',
+                    labelText: l10n.tr('Kart Numarası', 'Card Number'),
                     prefixIcon: const Icon(Icons.numbers),
                     suffixIcon: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -299,7 +299,7 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
                             if (_numberController.text.isNotEmpty) {
                               _copyField(
                                 _numberController.text,
-                                'Kart numarası',
+                                l10n.tr('Kart numarası', 'Card number'),
                               );
                             }
                           },
@@ -320,8 +320,8 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
                         ),
                         label: Text(
                           luhnOk
-                              ? '$brand • Luhn Geçerli'
-                              : '$brand • Luhn Hatası (Numarayı kontrol edin)',
+                              ? '$brand • ${l10n.tr('Geçerli', 'Valid')}'
+                              : '$brand • ${l10n.tr('Geçersiz numara', 'Invalid number')}',
                           style: const TextStyle(fontSize: 12),
                         ),
                       ),
@@ -335,9 +335,10 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
                       child: TextField(
                         controller: _expiryController,
                         onChanged: (_) => setState(() {}),
-                        decoration: const InputDecoration(
-                          labelText: 'Son Kullanma (AA/YY)',
-                          prefixIcon: Icon(Icons.date_range),
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('Son Kullanma', 'Expiry'),
+                          hintText: l10n.tr('AA/YY', 'MM/YY'),
+                          prefixIcon: const Icon(Icons.date_range),
                         ),
                       ),
                     ),
@@ -348,7 +349,7 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
                         keyboardType: TextInputType.number,
                         obscureText: _obscureCvv,
                         decoration: InputDecoration(
-                          labelText: 'CVV / CVC',
+                          labelText: 'CVV',
                           prefixIcon: const Icon(Icons.security),
                           suffixIcon: IconButton(
                             icon: Icon(
@@ -377,7 +378,7 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
                   keyboardType: TextInputType.number,
                   obscureText: _obscurePin,
                   decoration: InputDecoration(
-                    labelText: 'Kart PIN Kodu (İsteğe Bağlı)',
+                    labelText: l10n.tr('Kart PIN', 'Card PIN'),
                     prefixIcon: const Icon(Icons.dialpad),
                     suffixIcon: IconButton(
                       icon: Icon(
@@ -404,10 +405,10 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
                       width: 150,
                       child: TextField(
                         controller: _tagInputController,
-                        decoration: const InputDecoration(
-                          hintText: '+ Etiket ekle',
+                        decoration: InputDecoration(
+                          hintText: l10n.tr('+ Etiket', '+ Tag'),
                           isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
+                          contentPadding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 8,
                           ),
@@ -421,8 +422,8 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
                 TextField(
                   controller: _notesController,
                   maxLines: 3,
-                  decoration: const InputDecoration(
-                    labelText: 'Banka Şubesi / Müşteri Hizmetleri / Ek Notlar',
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Notlar', 'Notes'),
                     alignLabelWithHint: true,
                   ),
                 ),

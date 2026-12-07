@@ -35,9 +35,34 @@ class SettingsProvider extends ChangeNotifier {
   int _globalExpiryDays = 0;
   bool _autoCheckUpdates = true;
   DateTime? _lastUpdateCheckAt;
+  static const double minSidebarWidth = 180.0;
+  static const double maxSidebarWidth = 360.0;
+  static const double defaultSidebarWidth = 256.0;
+  static const double collapsedSidebarWidth = 64.0;
+
   bool _desktopWindowMaximized = false;
   double? _desktopWindowWidth;
   double? _desktopWindowHeight;
+  bool _powerSavingMode = false;
+  double _sidebarWidth = defaultSidebarWidth;
+  bool _sidebarCollapsed = false;
+  bool _showWebsiteIcons = true;
+  bool _secretValueObscured = true;
+
+  // Persisted Password Generator settings
+  String _pwGenMode = 'password'; // 'password' or 'passphrase'
+  int _pwGenLength = 24;
+  bool _pwGenUppercase = true;
+  bool _pwGenLowercase = true;
+  bool _pwGenDigits = true;
+  bool _pwGenSymbols = true;
+  bool _pwGenExcludeAmbiguous = true;
+  int _pwGenWordCount = 5;
+  String _pwGenSeparator = '-';
+  bool _pwGenCapitalizeWords = true;
+  bool _pwGenIncludeNumber = true;
+
+  static const List<String> allowedPwGenSeparators = ['-', '_', '.', ' ', '#', '/'];
 
   bool _loaded = false;
 
@@ -58,6 +83,22 @@ class SettingsProvider extends ChangeNotifier {
   bool get desktopWindowMaximized => _desktopWindowMaximized;
   double? get desktopWindowWidth => _desktopWindowWidth;
   double? get desktopWindowHeight => _desktopWindowHeight;
+  bool get powerSavingMode => _powerSavingMode;
+  double get sidebarWidth => _sidebarWidth;
+  bool get sidebarCollapsed => _sidebarCollapsed;
+  bool get showWebsiteIcons => _showWebsiteIcons;
+  bool get secretValueObscured => _secretValueObscured;
+  String get pwGenMode => _pwGenMode;
+  int get pwGenLength => _pwGenLength;
+  bool get pwGenUppercase => _pwGenUppercase;
+  bool get pwGenLowercase => _pwGenLowercase;
+  bool get pwGenDigits => _pwGenDigits;
+  bool get pwGenSymbols => _pwGenSymbols;
+  bool get pwGenExcludeAmbiguous => _pwGenExcludeAmbiguous;
+  int get pwGenWordCount => _pwGenWordCount;
+  String get pwGenSeparator => _pwGenSeparator;
+  bool get pwGenCapitalizeWords => _pwGenCapitalizeWords;
+  bool get pwGenIncludeNumber => _pwGenIncludeNumber;
   bool get isLoaded => _loaded;
 
   ThemeMode get themeMode {
@@ -117,6 +158,43 @@ class SettingsProvider extends ChangeNotifier {
         prefs.getBool(AppConstants.keyDesktopWindowMaximized) ?? false;
     _desktopWindowWidth = prefs.getDouble(AppConstants.keyDesktopWindowWidth);
     _desktopWindowHeight = prefs.getDouble(AppConstants.keyDesktopWindowHeight);
+    _powerSavingMode =
+        prefs.getBool(AppConstants.keyPowerSavingMode) ?? false;
+    _sidebarWidth = (prefs.getDouble(AppConstants.keySidebarWidth) ??
+            defaultSidebarWidth)
+        .clamp(minSidebarWidth, maxSidebarWidth)
+        .toDouble();
+    _sidebarCollapsed =
+        prefs.getBool(AppConstants.keySidebarCollapsed) ?? false;
+    _showWebsiteIcons =
+        prefs.getBool(AppConstants.keyShowWebsiteIcons) ?? true;
+    _secretValueObscured =
+        prefs.getBool(AppConstants.keySecretValueObscured) ?? true;
+
+    final rawMode = prefs.getString(AppConstants.keyPwGenMode);
+    _pwGenMode = rawMode == 'passphrase' ? 'passphrase' : 'password';
+    _pwGenLength =
+        (prefs.getInt(AppConstants.keyPwGenLength) ?? 24).clamp(8, 256);
+    _pwGenUppercase = prefs.getBool(AppConstants.keyPwGenUppercase) ?? true;
+    _pwGenLowercase = prefs.getBool(AppConstants.keyPwGenLowercase) ?? true;
+    _pwGenDigits = prefs.getBool(AppConstants.keyPwGenDigits) ?? true;
+    _pwGenSymbols = prefs.getBool(AppConstants.keyPwGenSymbols) ?? true;
+    if (!_pwGenUppercase && !_pwGenLowercase && !_pwGenDigits && !_pwGenSymbols) {
+      _pwGenLowercase = true;
+    }
+    _pwGenExcludeAmbiguous =
+        prefs.getBool(AppConstants.keyPwGenExcludeAmbiguous) ?? true;
+    _pwGenWordCount =
+        (prefs.getInt(AppConstants.keyPwGenWordCount) ?? 5).clamp(3, 12);
+    final rawSep = prefs.getString(AppConstants.keyPwGenSeparator) ?? '-';
+    _pwGenSeparator =
+        allowedPwGenSeparators.contains(rawSep) ? rawSep : '-';
+    _pwGenCapitalizeWords =
+        prefs.getBool(AppConstants.keyPwGenCapitalizeWords) ?? true;
+    _pwGenIncludeNumber =
+        prefs.getBool(AppConstants.keyPwGenIncludeNumber) ?? true;
+
+    _applyImageCacheLimits(_powerSavingMode);
 
     ClipboardService.setDefaultTimeoutSeconds(_clipboardTimeoutSeconds);
     await NativeBridgeService.setFlagSecure(_flagSecureEnabled);
@@ -233,6 +311,9 @@ class SettingsProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// True when startup update check should run once per app launch.
+  bool get shouldCheckUpdateOnLaunch => _autoCheckUpdates;
+
   bool shouldRunStartupUpdateCheck({
     DateTime? now,
     Duration minInterval = const Duration(hours: 12),
@@ -273,5 +354,113 @@ class SettingsProvider extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(AppConstants.keyDesktopWindowWidth, width);
     await prefs.setDouble(AppConstants.keyDesktopWindowHeight, height);
+  }
+
+  void _applyImageCacheLimits(bool powerSaving) {
+    try {
+      final cache = PaintingBinding.instance.imageCache;
+      cache.maximumSize = powerSaving ? 30 : 1000;
+      cache.maximumSizeBytes = powerSaving ? (15 << 20) : (100 << 20);
+      if (powerSaving && cache.currentSize > cache.maximumSize) {
+        cache.clear();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> setPowerSavingMode(bool enabled) async {
+    if (_powerSavingMode == enabled) return;
+    _powerSavingMode = enabled;
+    _applyImageCacheLimits(enabled);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppConstants.keyPowerSavingMode, enabled);
+    notifyListeners();
+  }
+
+  Future<void> setSidebarWidth(double width) async {
+    final clamped = width.clamp(minSidebarWidth, maxSidebarWidth).toDouble();
+    if ((_sidebarWidth - clamped).abs() < 0.5) return;
+    _sidebarWidth = clamped;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(AppConstants.keySidebarWidth, clamped);
+    notifyListeners();
+  }
+
+  Future<void> setSidebarCollapsed(bool collapsed) async {
+    if (_sidebarCollapsed == collapsed) return;
+    _sidebarCollapsed = collapsed;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppConstants.keySidebarCollapsed, collapsed);
+    notifyListeners();
+  }
+
+  Future<void> toggleSidebarCollapsed() =>
+      setSidebarCollapsed(!_sidebarCollapsed);
+
+  Future<void> setShowWebsiteIcons(bool enabled) async {
+    if (_showWebsiteIcons == enabled) return;
+    _showWebsiteIcons = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppConstants.keyShowWebsiteIcons, enabled);
+    notifyListeners();
+  }
+
+  Future<void> setSecretValueObscured(bool obscured) async {
+    if (_secretValueObscured == obscured) return;
+    _secretValueObscured = obscured;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(AppConstants.keySecretValueObscured, obscured);
+  }
+
+  Future<void> savePasswordGeneratorSettings({
+    String? mode,
+    int? length,
+    bool? uppercase,
+    bool? lowercase,
+    bool? digits,
+    bool? symbols,
+    bool? excludeAmbiguous,
+    int? wordCount,
+    String? separator,
+    bool? capitalizeWords,
+    bool? includeNumber,
+  }) async {
+    if (mode != null) {
+      _pwGenMode = mode == 'passphrase' ? 'passphrase' : 'password';
+    }
+    if (length != null) {
+      _pwGenLength = length.clamp(8, 256);
+    }
+    if (uppercase != null) _pwGenUppercase = uppercase;
+    if (lowercase != null) _pwGenLowercase = lowercase;
+    if (digits != null) _pwGenDigits = digits;
+    if (symbols != null) _pwGenSymbols = symbols;
+    if (!_pwGenUppercase && !_pwGenLowercase && !_pwGenDigits && !_pwGenSymbols) {
+      _pwGenLowercase = true;
+    }
+    if (excludeAmbiguous != null) _pwGenExcludeAmbiguous = excludeAmbiguous;
+    if (wordCount != null) _pwGenWordCount = wordCount.clamp(3, 12);
+    if (separator != null && allowedPwGenSeparators.contains(separator)) {
+      _pwGenSeparator = separator;
+    }
+    if (capitalizeWords != null) _pwGenCapitalizeWords = capitalizeWords;
+    if (includeNumber != null) _pwGenIncludeNumber = includeNumber;
+
+    notifyListeners();
+
+    final prefs = await SharedPreferences.getInstance();
+    await Future.wait([
+      prefs.setString(AppConstants.keyPwGenMode, _pwGenMode),
+      prefs.setInt(AppConstants.keyPwGenLength, _pwGenLength),
+      prefs.setBool(AppConstants.keyPwGenUppercase, _pwGenUppercase),
+      prefs.setBool(AppConstants.keyPwGenLowercase, _pwGenLowercase),
+      prefs.setBool(AppConstants.keyPwGenDigits, _pwGenDigits),
+      prefs.setBool(AppConstants.keyPwGenSymbols, _pwGenSymbols),
+      prefs.setBool(AppConstants.keyPwGenExcludeAmbiguous, _pwGenExcludeAmbiguous),
+      prefs.setInt(AppConstants.keyPwGenWordCount, _pwGenWordCount),
+      prefs.setString(AppConstants.keyPwGenSeparator, _pwGenSeparator),
+      prefs.setBool(AppConstants.keyPwGenCapitalizeWords, _pwGenCapitalizeWords),
+      prefs.setBool(AppConstants.keyPwGenIncludeNumber, _pwGenIncludeNumber),
+    ]);
   }
 }

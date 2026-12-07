@@ -28,11 +28,11 @@ void main() {
   });
 
   group('Feature 11: Desktop Extension Bundling Contracts', () {
-    test('pubspec.yaml declares extension/ assets and v1.5.0 release version', () {
+    test('pubspec.yaml declares extension/ assets and v1.6.0 release version', () {
       final pubspec = File('pubspec.yaml').readAsStringSync();
       expect(pubspec, contains('- extension/'));
       expect(pubspec, contains('- extension/icons/'));
-      expect(pubspec, contains('version: 1.5.0+6'));
+      expect(pubspec, contains('version: 1.6.0+7'));
     });
 
     test('windows/CMakeLists.txt installs extension/ excluding test/', () {

@@ -53,7 +53,13 @@ class NativeBridgeService {
   static void Function(bool isMaximized)? onWindowMaximizedChanged;
   static final List<void Function(bool isMaximized)>
       _windowMaximizedListeners = [];
+  static void Function(bool isVisible)? onWindowVisibilityChanged;
+  static final List<void Function(bool isVisible)>
+      _windowVisibilityListeners = [];
+  static bool _isWindowVisible = true;
   static QuickSearchContext? _lastQuickSearchContext;
+
+  static bool get isWindowVisible => _isWindowVisible;
 
   static void addWindowMaximizedListener(
     void Function(bool isMaximized) listener,
@@ -67,6 +73,20 @@ class NativeBridgeService {
     void Function(bool isMaximized) listener,
   ) {
     _windowMaximizedListeners.remove(listener);
+  }
+
+  static void addWindowVisibilityListener(
+    void Function(bool isVisible) listener,
+  ) {
+    if (!_windowVisibilityListeners.contains(listener)) {
+      _windowVisibilityListeners.add(listener);
+    }
+  }
+
+  static void removeWindowVisibilityListener(
+    void Function(bool isVisible) listener,
+  ) {
+    _windowVisibilityListeners.remove(listener);
   }
 
   static QuickSearchContext? get lastQuickSearchContext =>
@@ -86,6 +106,7 @@ class NativeBridgeService {
     void Function(QuickSearchContext? context)? onQuickSearchContextRequested,
     void Function()? onLockVaultRequested,
     void Function(bool isMaximized)? onWindowMaximizedChanged,
+    void Function(bool isVisible)? onWindowVisibilityChanged,
   }) async {
     _onQuickSearchRequested =
         onQuickSearchRequested ?? _onQuickSearchRequested;
@@ -95,6 +116,9 @@ class NativeBridgeService {
     NativeBridgeService.onWindowMaximizedChanged =
         onWindowMaximizedChanged ??
             NativeBridgeService.onWindowMaximizedChanged;
+    NativeBridgeService.onWindowVisibilityChanged =
+        onWindowVisibilityChanged ??
+            NativeBridgeService.onWindowVisibilityChanged;
     if (_initialized || kIsWeb) return;
     _initialized = true;
 
@@ -138,6 +162,26 @@ class NativeBridgeService {
           for (final listener
               in List<void Function(bool)>.from(_windowMaximizedListeners)) {
             listener(isMaximized);
+          }
+        }
+        break;
+      case 'onWindowVisibilityChanged':
+        bool? isVisible;
+        final args = call.arguments;
+        if (args is Map) {
+          final raw = args['isVisible'];
+          if (raw is bool) {
+            isVisible = raw;
+          }
+        } else if (args is bool) {
+          isVisible = args;
+        }
+        if (isVisible != null) {
+          _isWindowVisible = isVisible;
+          NativeBridgeService.onWindowVisibilityChanged?.call(isVisible);
+          for (final listener
+              in List<void Function(bool)>.from(_windowVisibilityListeners)) {
+            listener(isVisible);
           }
         }
         break;
@@ -196,13 +240,16 @@ class NativeBridgeService {
     _onLockVaultRequested = null;
     onWindowMaximizedChanged = null;
     _windowMaximizedListeners.clear();
+    onWindowVisibilityChanged = null;
+    _windowVisibilityListeners.clear();
+    _isWindowVisible = true;
     _lastQuickSearchContext = null;
     _channel.setMethodCallHandler(null);
   }
 
-  /// Toggles Android FLAG_SECURE (prevents screenshots & recent-apps thumbnail leaks).
+  /// Toggles screen capture protection (Android FLAG_SECURE / macOS NSWindow.sharingType).
   static Future<void> setFlagSecure(bool enabled) async {
-    if (kIsWeb || !Platform.isAndroid) return;
+    if (kIsWeb || !(Platform.isAndroid || Platform.isMacOS)) return;
     try {
       await _channel.invokeMethod('setFlagSecure', {'enabled': enabled});
     } on MissingPluginException {

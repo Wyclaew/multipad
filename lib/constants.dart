@@ -3,8 +3,8 @@
 import 'package:flutter/material.dart';
 
 class AppConstants {
-  static const String appVersion = '1.5.0';
-  static const int buildNumber = 6;
+  static const String appVersion = '1.6.0';
+  static const int buildNumber = 7;
 
   // Can be configured here or entered directly in the app's Setup / Settings screen.
   static const String defaultSupabaseUrl = '';
@@ -19,6 +19,7 @@ class AppConstants {
   static const String keyCachedEmail = 'multipad_cached_email';
   static const String keyOfflineItems = 'multipad_offline_items';
   static const String keySqliteMigrated = 'multipad_sqlite_migrated_v1';
+  static const String keyMacOsDbMigrated = 'multipad_macos_db_migrated_v1';
   static const String keyGlobalPasswordExpiryDays =
       'multipad_global_password_expiry_days'; // 0 = off, 30, 60, 90, 180, 365
 
@@ -64,6 +65,27 @@ class AppConstants {
       'multipad_desktop_window_maximized';
   static const String keyDesktopWindowWidth = 'multipad_desktop_window_width';
   static const String keyDesktopWindowHeight = 'multipad_desktop_window_height';
+  static const String keyPowerSavingMode = 'multipad_power_saving_mode';
+  static const String keySidebarWidth = 'multipad_sidebar_width';
+  static const String keySidebarCollapsed = 'multipad_sidebar_collapsed';
+  static const String keyShowWebsiteIcons = 'multipad_show_website_icons';
+  static const String keyLocalDeviceId = 'multipad_local_device_id';
+  static const String keySecretValueObscured = 'multipad_secret_value_obscured';
+
+  // Password Generator preferences
+  static const String keyPwGenMode = 'multipad_pwgen_mode';
+  static const String keyPwGenLength = 'multipad_pwgen_length';
+  static const String keyPwGenUppercase = 'multipad_pwgen_uppercase';
+  static const String keyPwGenLowercase = 'multipad_pwgen_lowercase';
+  static const String keyPwGenDigits = 'multipad_pwgen_digits';
+  static const String keyPwGenSymbols = 'multipad_pwgen_symbols';
+  static const String keyPwGenExcludeAmbiguous =
+      'multipad_pwgen_exclude_ambiguous';
+  static const String keyPwGenWordCount = 'multipad_pwgen_word_count';
+  static const String keyPwGenSeparator = 'multipad_pwgen_separator';
+  static const String keyPwGenCapitalizeWords =
+      'multipad_pwgen_capitalize_words';
+  static const String keyPwGenIncludeNumber = 'multipad_pwgen_include_number';
 
   // Crypto parameters
   static const int pbkdf2Iterations = 100000;

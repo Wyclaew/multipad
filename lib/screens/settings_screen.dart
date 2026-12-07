@@ -22,7 +22,9 @@ import '../widgets/easter_egg_dialog.dart';
 import '../widgets/update_dialog.dart';
 import 'backup_screen.dart';
 import 'conflicts_screen.dart';
+import 'connected_devices_screen.dart';
 import 'device_pairing_screen.dart';
+import 'help_faq_screen.dart';
 import 'import_screen.dart';
 import 'security_logs_screen.dart';
 
@@ -66,10 +68,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _versionTapCount++;
     if (_versionTapCount >= 7) {
       _versionTapCount = 0;
-      showDialog<void>(
-        context: context,
-        builder: (_) => const EasterEggDialog(),
-      );
+      EasterEggDialog.show(context);
     }
   }
 
@@ -981,9 +980,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     return Scaffold(
       appBar: AppBar(title: Text(l10n.settings)),
-      body: ListView(
-        padding: const EdgeInsets.only(bottom: 32),
-        children: [
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 780),
+          child: ListView(
+            padding: const EdgeInsets.only(bottom: 32),
+            children: [
           _SectionHeader(l10n.secSecurity, icon: Icons.security_rounded),
           _SettingsCard(
             children: [
@@ -1009,21 +1011,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 title: Text(
                   isMacOS
                       ? l10n.tr(
-                          'Pencere Küçültüldüğünde / Gizlendiğinde Kilitle',
-                          'Lock when Window Minimized or Hidden',
+                          'Pencere Gizlenince Kilitle',
+                          'Lock When Hidden',
                         )
                       : l10n.tr('Arka Plana Alınca Kilitle', 'Lock on Background'),
-                ),
-                subtitle: Text(
-                  isMacOS
-                      ? l10n.tr(
-                          'Pencere simge durumuna küçültüldüğünde veya gizlendiğinde kasayı anında kilitle',
-                          'Immediately lock the vault when minimized or moved to background',
-                        )
-                      : l10n.tr(
-                          'Uygulama simge durumuna küçültülünce kasayı kilitle',
-                          'Lock vault when app leaves foreground',
-                        ),
                 ),
                 value: settings.lockOnBackground,
                 onChanged: settings.setLockOnBackground,
@@ -1033,13 +1024,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 SwitchListTile(
                   secondary: const Icon(Icons.screenshot_monitor_outlined),
                   title: Text(
-                    l10n.tr('Ekran Görüntüsü Koruması (FLAG_SECURE)', 'Screen Capture Protection (FLAG_SECURE)'),
-                  ),
-                  subtitle: Text(
-                    l10n.tr(
-                      'Son uygulamalar önizlemesini ve ekran görüntüsünü engeller',
-                      'Blocks screenshots and Android Recents preview',
-                    ),
+                    l10n.tr('Ekran Görüntüsü Koruması', 'Screen Capture Protection'),
                   ),
                   value: settings.flagSecureEnabled,
                   onChanged: settings.setFlagSecureEnabled,
@@ -1069,8 +1054,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   subtitle: auth.isBiometricTemporarilyDisabled
                       ? Text(
                           l10n.tr(
-                            'Üst üste hatalı deneme nedeniyle geçici devre dışı',
-                            'Temporarily disabled due to failed attempts',
+                            'Geçici olarak devre dışı',
+                            'Temporarily disabled',
                           ),
                           style: const TextStyle(color: Colors.orangeAccent),
                         )
@@ -1092,8 +1077,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 title: Text(l10n.quickPin),
                 subtitle: Text(
                   auth.isQuickPinEnabled
-                      ? l10n.tr('Aktif (Değiştirmek için dokunun)', 'Enabled (Tap to manage)')
-                      : l10n.tr('Hızlı kilitleme için ikincil PIN ayarlayın', 'Set secondary PIN for fast unlock'),
+                      ? l10n.tr('Aktif', 'Enabled')
+                      : l10n.tr('Kapalı', 'Off'),
                 ),
                 onTap: () => _openQuickPinDialog(auth),
               ),
@@ -1101,16 +1086,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
               if (!auth.isDuressMode) ...[
                 ListTile(
                   leading: const Icon(Icons.enhanced_encryption_outlined),
-                  title: Text(l10n.tr('Anahtar Türetme (KDF)', 'Key Derivation (KDF)')),
+                  title: Text(l10n.tr('Anahtar Türetme', 'Key Derivation')),
                   subtitle: Text(
                     auth.isArgon2idActive
-                        ? l10n.tr(
-                            'Argon2id (Bellek-sert / Aktif)',
-                            'Argon2id (Memory-hard / Active)',
-                          )
+                        ? 'Argon2id'
                         : l10n.tr(
-                            'PBKDF2-HMAC-SHA256 (Argon2id yükseltmesi mevcut)',
-                            'PBKDF2-HMAC-SHA256 (Argon2id upgrade available)',
+                            'PBKDF2 (Argon2id mevcut)',
+                            'PBKDF2 (Argon2id available)',
                           ),
                   ),
                   trailing: auth.isArgon2idActive
@@ -1124,24 +1106,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ListTile(
                   leading: const Icon(Icons.password_outlined),
                   title: Text(l10n.tr('Ana Parolayı Değiştir', 'Change Master Password')),
-                  subtitle: Text(
-                    l10n.tr(
-                      'Tüm kasayı yeni anahtarla yeniden şifreler',
-                      'Re-encrypts entire vault with a new key',
-                    ),
-                  ),
+                  trailing: const Icon(Icons.chevron_right),
                   onTap: () => _openChangeMasterPasswordDialog(auth, vault),
                 ),
 
                 ListTile(
                   leading: const Icon(Icons.warning_amber_rounded),
                   title: Text(
-                    l10n.tr('Sahte / Panik Parolası (Duress)', 'Duress / Panic Password'),
+                    l10n.tr('Panik Parolası', 'Duress Password'),
                   ),
                   subtitle: Text(
                     auth.isDuressEnabled
-                        ? l10n.tr('Aktif (Panik kasası hazır)', 'Enabled (Decoy vault ready)')
-                        : l10n.tr('Acil durumlar için ikinci zararsız kasa şifresi', 'Secondary password for decoy vault'),
+                        ? l10n.tr('Aktif', 'Enabled')
+                        : l10n.tr('Kapalı', 'Off'),
                   ),
                   onTap: () => _openDuressDialog(auth),
                 ),
@@ -1171,13 +1148,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
               if (isCloudConnected) ...[
                 ListTile(
                   leading: const Icon(Icons.verified_user_outlined),
-                  title: Text(l10n.tr('Hesap Seviyesi 2FA (TOTP)', 'Account-Level 2FA (TOTP)')),
+                  title: Text(l10n.tr('Hesap 2FA', 'Account 2FA')),
                   subtitle: _loadingMfa
                       ? Text(l10n.tr('Kontrol ediliyor...', 'Checking...'))
                       : Text(
                           verifiedMfaCount > 0
-                              ? l10n.tr('Etkin ($verifiedMfaCount doğrulayıcı)', 'Enabled ($verifiedMfaCount factor)')
-                              : l10n.tr('Kapalı — giriş için önerilir', 'Disabled — recommended'),
+                              ? l10n.tr('Etkin', 'Enabled')
+                              : l10n.tr('Kapalı', 'Off'),
                         ),
                   trailing: Icon(
                     verifiedMfaCount > 0 ? Icons.check_circle : Icons.chevron_right,
@@ -1188,28 +1165,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ListTile(
                   leading: const Icon(Icons.devices_other_outlined),
                   title: Text(
-                    l10n.tr('Diğer Tüm Cihazlardan Çıkış Yap', 'Sign Out All Other Devices'),
+                    l10n.tr('Bağlı Cihazlar', 'Connected Devices'),
                   ),
-                  subtitle: Text(
-                    l10n.tr(
-                      'Bu cihaz hariç aktif Supabase oturumlarını iptal eder',
-                      'Revokes all other cloud sessions except this device',
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => const ConnectedDevicesScreen(),
                     ),
                   ),
-                  onTap: () async {
-                    final messenger = ScaffoldMessenger.of(context);
-                    final ok = await auth.signOutOtherDevices();
-                    if (!mounted) return;
-                    messenger.showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          ok
-                              ? l10n.tr('Diğer cihaz oturumları kapatıldı.', 'Signed out other devices.')
-                              : (auth.errorMessage ?? 'Error'),
-                        ),
-                      ),
-                    );
-                  },
                 ),
               ],
 
@@ -1240,12 +1203,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ListTile(
                 leading: const Icon(Icons.history_edu_outlined),
                 title: Text(l10n.securityLogs),
-                subtitle: Text(
-                  l10n.tr(
-                    'Başarısız giriş ve güvenlik olaylarının şifreli kaydı',
-                    'Encrypted log of failed attempts & security events',
-                  ),
-                ),
+                trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const SecurityLogsScreen()),
                 ),
@@ -1302,6 +1260,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   onSelected: settings.setLocaleCode,
                 ),
               ),
+
+              SwitchListTile(
+                secondary: const Icon(Icons.public_rounded),
+                title: Text(
+                  l10n.tr('Web Sitesi İkonları', 'Website Icons'),
+                ),
+                value: settings.showWebsiteIcons,
+                onChanged: settings.setShowWebsiteIcons,
+              ),
+
+              SwitchListTile(
+                secondary: const Icon(Icons.battery_saver_rounded),
+                title: Text(
+                  l10n.tr('Güç Tasarrufu Modu', 'Power Saving Mode'),
+                ),
+                value: settings.powerSavingMode,
+                onChanged: settings.setPowerSavingMode,
+              ),
             ],
           ),
 
@@ -1323,19 +1299,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ? l10n.tr('Menü Çubuğunda Çalıştır', 'Keep in Menu Bar')
                           : l10n.tr('Sistem Tepsisinde Çalıştır', 'Minimize to System Tray'),
                     ),
-                    subtitle: Text(
-                      l10n.tr(
-                        'Pencere kapatıldığında arka planda açık kalır',
-                        'Keeps app running in tray when window is closed',
-                      ),
-                    ),
                     value: settings.trayEnabled,
                     onChanged: settings.setTrayEnabled,
                   ),
                   SwitchListTile(
                     secondary: const Icon(Icons.keyboard_command_key_rounded),
                     title: Text(
-                      l10n.tr('Global Hızlı Arama Kısayolu', 'Global Quick Search Hotkey'),
+                      l10n.tr('Hızlı Arama Kısayolu', 'Quick Search Hotkey'),
                     ),
                     subtitle: Text(
                       Platform.isMacOS ? 'Cmd + Shift + Space' : 'Ctrl + Shift + Space',
@@ -1352,13 +1322,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   SwitchListTile(
                     secondary: const Icon(Icons.auto_fix_high_outlined),
-                    title: Text(l10n.tr('Android Otomatik Doldurma İndeksi', 'Android Autofill Service Index')),
-                    subtitle: Text(
-                      l10n.tr(
-                        'Chrome ve diğer uygulamalarda parola/TOTP önerisi için şifreli önbellek tutar',
-                        'Keeps Keystore-encrypted cache for Chrome & app autofill',
-                      ),
-                    ),
+                    title: Text(l10n.tr('Otomatik Doldurma İndeksi', 'Autofill Index')),
                     value: settings.autofillEnabled,
                     onChanged: (v) async {
                       await settings.setAutofillEnabled(v);
@@ -1368,14 +1332,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ListTile(
                     leading: const Icon(Icons.open_in_new),
                     title: Text(
-                      l10n.tr('Android Otomatik Doldurma Servisini Seç', 'Open Android Autofill Settings'),
+                      l10n.tr('Otomatik Doldurma Ayarları', 'Autofill Settings'),
                     ),
-                    subtitle: Text(
-                      l10n.tr(
-                        'Sistem ayarlarında MultiPad\'i varsayılan sağlayıcı yapın',
-                        'Set MultiPad as your system autofill service',
-                      ),
-                    ),
+                    trailing: const Icon(Icons.chevron_right),
                     onTap: () {
                       final auth = context.read<AuthProvider>();
                       auth.runWithoutAutoLockUntilResumed(
@@ -1386,18 +1345,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ListTile(
                     leading: const Icon(Icons.touch_app_outlined),
                     title: Text(
-                      l10n.tr(
-                        'Hızlı Doldurma & Görev Çubuğu (Erişilebilirlik)',
-                        'Quick Fill & Notification Tile (Accessibility)',
-                      ),
+                      l10n.tr('Hızlı Doldurma (Erişilebilirlik)', 'Quick Fill (Accessibility)'),
                     ),
-                    subtitle: Text(
-                      l10n.tr(
-                        'Bildirim çubuğundaki MultiPad butonu ile şifre ve 2FA kodunu otomatik doldurur',
-                        'Autofill credentials & 2FA directly via the Quick Settings notification tile',
-                      ),
-                    ),
-                    trailing: const Icon(Icons.arrow_forward_ios, size: 14),
+                    trailing: const Icon(Icons.chevron_right),
                     onTap: () {
                       final auth = context.read<AuthProvider>();
                       auth.runWithoutAutoLockUntilResumed(
@@ -1408,13 +1358,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ListTile(
                     leading: const Icon(Icons.sync),
                     title: Text(
-                      l10n.tr('Otomatik Doldurma Önbelleğini Eşitle', 'Sync Autofill Cache Now'),
-                    ),
-                    subtitle: Text(
-                      l10n.tr(
-                        'Kasadaki parolaları Android donanım anahtarlığına yazar',
-                        'Writes current vault passwords to Android Keystore cache',
-                      ),
+                      l10n.tr('Otomatik Doldurma Önbelleğini Eşitle', 'Sync Autofill Cache'),
                     ),
                     onTap: () async {
                       await vault.syncAutofillIndex(true);
@@ -1423,8 +1367,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           SnackBar(
                             content: Text(
                               l10n.tr(
-                                '✓ Otomatik doldurma donanım önbelleği güncellendi.',
-                                '✓ Autofill Keystore cache synchronized.',
+                                '✓ Otomatik doldurma önbelleği güncellendi.',
+                                '✓ Autofill cache synchronized.',
                               ),
                             ),
                             behavior: SnackBarBehavior.floating,
@@ -1453,12 +1397,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ListTile(
                 leading: const Icon(Icons.file_upload_outlined),
                 title: Text(l10n.importPasswords),
-                subtitle: Text(
-                  l10n.tr(
-                    'Chrome, Edge, Bitwarden veya KeePass içe aktarımı',
-                    'Import from Chrome, Edge, Bitwarden or KeePass',
-                  ),
-                ),
+                trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const ImportScreen()),
                 ),
@@ -1467,12 +1406,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ListTile(
                 leading: const Icon(Icons.backup_outlined),
                 title: Text(l10n.backup),
-                subtitle: Text(
-                  l10n.tr(
-                    'Argon2id + AES-GCM şifreli taşınabilir yedek dosyası',
-                    'Argon2id + AES-GCM encrypted portable backup',
-                  ),
-                ),
+                trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const BackupScreen()),
                 ),
@@ -1481,12 +1415,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ListTile(
                 leading: const Icon(Icons.devices_outlined),
                 title: Text(l10n.devicePairing),
-                subtitle: Text(
-                  l10n.tr(
-                    'Aynı ağda veya aktarım koduyla başka cihaza kurulum gönder',
-                    'Transfer vault credentials to another device via LAN or code',
-                  ),
-                ),
+                trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(
                     builder: (_) =>
@@ -1501,11 +1430,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     isCloudConnected ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
                     color: isCloudConnected ? Colors.green : null,
                   ),
-                  title: Text(l10n.tr('Bulut Senkronizasyonu (Supabase)', 'Cloud Sync (Supabase)')),
+                  title: Text(l10n.tr('Bulut Senkronizasyonu', 'Cloud Sync')),
                   subtitle: Text(
                     isCloudConnected
                         ? (auth.currentUserEmail ?? SupabaseService.currentUser?.email ?? 'Connected')
-                        : l10n.tr('Bağlı değil — bağlamak için dokunun', 'Not connected — tap to connect'),
+                        : l10n.tr('Bağlı değil', 'Not connected'),
                   ),
                   onTap: () => isCloudConnected
                       ? vault.loadVault()
@@ -1515,7 +1444,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
               SwitchListTile(
                 secondary: const Icon(Icons.auto_awesome_outlined),
                 title: Text(l10n.autoCheckUpdatesTitle),
-                subtitle: Text(l10n.autoCheckUpdatesSubtitle),
                 value: settings.autoCheckUpdates,
                 onChanged: settings.setAutoCheckUpdates,
               ),
@@ -1534,11 +1462,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
 
               ListTile(
-                leading: const Icon(Icons.info_outline),
-                title: Text(l10n.tr('Sürüm Bilgisi', 'Version')),
-                subtitle: Text(
-                  'v${AppConstants.appVersion} (Build ${AppConstants.buildNumber})',
+                key: const Key('settings_help_faq_tile'),
+                leading: const Icon(Icons.help_outline_rounded),
+                title: Text(l10n.helpFaq),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const HelpFaqScreen()),
                 ),
+              ),
+
+              ListTile(
+                key: const Key('settings_developer_tile'),
+                leading: const Icon(Icons.code_rounded),
+                title: Text(l10n.tr('Yapımcı', 'Developer')),
+                subtitle: const Text('WycDev'),
                 onTap: _handleVersionTap,
               ),
             ],
@@ -1598,6 +1535,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ],
           ),
         ],
+      ),
+        ),
       ),
     );
   }
@@ -1931,12 +1870,9 @@ class _BrowserBridgeCardState extends State<_BrowserBridgeCard> {
                 ],
               ),
             ),
-            const SizedBox(height: 16),
-
-            // 1-Click Browser Extension Installation Actions
-            const SizedBox(height: 16),
+            const SizedBox(height: 14),
             Text(
-              l10n.tr('Tarayıcı Eklentisini Yükleme & Bağlama', 'Install & Connect Browser Extension'),
+              l10n.tr('Tarayıcı Eklentisi Kurulumu', 'Install Browser Extension'),
               style: theme.textTheme.labelMedium?.copyWith(
                 fontWeight: FontWeight.bold,
               ),
@@ -1948,7 +1884,7 @@ class _BrowserBridgeCardState extends State<_BrowserBridgeCard> {
               children: [
                 FilledButton.tonalIcon(
                   icon: const Icon(Icons.travel_explore, size: 18),
-                  label: Text(l10n.tr('Firefox\'a Yükle (about:debugging)', 'Install in Firefox')),
+                  label: Text(l10n.tr('Firefox\'a Yükle', 'Install in Firefox')),
                   onPressed: () async {
                     await ExtensionInstallerService.launchFirefoxDebugging();
                     if (!context.mounted) return;
@@ -2055,66 +1991,14 @@ class _BrowserBridgeCardState extends State<_BrowserBridgeCard> {
                 ),
               ],
             ),
-            const SizedBox(height: 16),
-
-            // Instructions Box
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerLow,
-                borderRadius: BorderRadius.circular(12),
+            const SizedBox(height: 12),
+            Text(
+              l10n.tr(
+                'Chrome, Edge veya Firefox eklentisinde yukarıdaki PIN ile eşleştirin (yalnızca yerel 127.0.0.1:$port).',
+                'Pair in Chrome, Edge, or Firefox extension with the PIN above (local 127.0.0.1:$port only).',
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.info_outline,
-                        size: 16,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        l10n.tr(
-                          'Tarayıcı Eklentisini Eşleştirme',
-                          'How to Pair Browser Extension',
-                        ),
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    l10n.tr(
-                      '1. Chrome, Edge veya Firefox MultiPad eklentisini açın.\n'
-                      '2. Yukarıdaki 6 haneli PIN kodunu girin.\n'
-                      '3. "MultiPad ile Eşleştir" butonuna tıklayın.',
-                      '1. Open MultiPad extension in Chrome, Edge, or Firefox.\n'
-                      '2. Enter the 6-digit PIN code displayed above.\n'
-                      '3. Click "Pair with MultiPad" to connect.',
-                    ),
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      height: 1.5,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    l10n.tr(
-                      '🔒 Eşleştirme yalnızca yerel döngü (127.0.0.1:48292) üzerinden gerçekleşir. İnternete veri gönderilmez.',
-                      '🔒 Pairing operates strictly over local loopback (127.0.0.1:48292). No data leaves your computer.',
-                    ),
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant.withValues(
-                        alpha: 0.8,
-                      ),
-                    ),
-                  ),
-                ],
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
           ],

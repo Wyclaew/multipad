@@ -37,6 +37,7 @@ class FlutterWindow : public Win32Window {
   void SyncGlobalHotkey();
   void UnregisterGlobalHotkey();
   void BringWindowToFront();
+  void NotifyWindowVisibilityChanged(bool is_visible);
   void ShowTrayContextMenu(HWND window);
 
   flutter::DartProject project_;
@@ -50,6 +51,7 @@ class FlutterWindow : public Win32Window {
   bool hotkey_registered_ = false;
   bool explicit_quit_ = false;
   std::optional<bool> last_is_maximized_;
+  std::optional<bool> last_is_visible_;
   HWND hotkey_hwnd_ = nullptr;
   NOTIFYICONDATAW tray_icon_{};
 };

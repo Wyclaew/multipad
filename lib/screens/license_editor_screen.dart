@@ -243,22 +243,22 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
               children: [
                 TextField(
                   controller: _titleController,
-                  decoration: const InputDecoration(
-                    labelText: 'Lisans Başlığı (örn. JetBrains, Windows Pro)',
-                    prefixIcon: Icon(Icons.verified_user_outlined),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Başlık', 'Title'),
+                    prefixIcon: const Icon(Icons.verified_user_outlined),
                   ),
                 ),
-                const SizedBox(height: 12),
                 FolderSelector(
+                  padding: const EdgeInsets.only(top: 12),
                   selectedFolderId: _folderId,
                   onChanged: (v) => setState(() => _folderId = v),
                 ),
                 const SizedBox(height: 16),
                 TextField(
                   controller: _productController,
-                  decoration: const InputDecoration(
-                    labelText: 'Yazılım / Ürün Adı',
-                    prefixIcon: Icon(Icons.apps_outlined),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Ürün Adı', 'Product Name'),
+                    prefixIcon: const Icon(Icons.apps_outlined),
                   ),
                 ),
                 const SizedBox(height: 16),
@@ -269,7 +269,7 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
                   obscureText: _obscureKey,
                   style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
                   decoration: InputDecoration(
-                    labelText: 'Lisans Anahtarı (Serial Key)',
+                    labelText: l10n.tr('Lisans Anahtarı', 'License Key'),
                     prefixIcon: const Icon(Icons.vpn_key_outlined),
                     suffixIcon: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -287,7 +287,10 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
                           icon: const Icon(Icons.copy),
                           onPressed: () {
                             if (_keyController.text.isNotEmpty) {
-                              _copyField(_keyController.text, 'Lisans anahtarı');
+                              _copyField(
+                                _keyController.text,
+                                l10n.tr('Lisans anahtarı', 'License key'),
+                              );
                             }
                           },
                         ),
@@ -298,9 +301,9 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
                 const SizedBox(height: 16),
                 TextField(
                   controller: _licensedToController,
-                  decoration: const InputDecoration(
-                    labelText: 'Lisans Sahibi (Ad / E-posta)',
-                    prefixIcon: Icon(Icons.person_outline),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Lisans Sahibi', 'Licensed To'),
+                    prefixIcon: const Icon(Icons.person_outline),
                   ),
                 ),
                 const SizedBox(height: 16),
@@ -309,8 +312,8 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
                     Expanded(
                       child: TextField(
                         controller: _purchaseDateController,
-                        decoration: const InputDecoration(
-                          labelText: 'Satın Alma Tarihi',
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('Satın Alma Tarihi', 'Purchase Date'),
                         ),
                       ),
                     ),
@@ -319,8 +322,9 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
                       child: TextField(
                         controller: _expiryDateController,
                         onChanged: (_) => setState(() {}),
-                        decoration: const InputDecoration(
-                          labelText: 'Bitiş Tarihi (YYYY-AA-GG)',
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('Bitiş Tarihi', 'Expiry Date'),
+                          hintText: l10n.tr('YYYY-AA-GG', 'YYYY-MM-DD'),
                         ),
                       ),
                     ),
@@ -350,10 +354,10 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
                       width: 150,
                       child: TextField(
                         controller: _tagInputController,
-                        decoration: const InputDecoration(
-                          hintText: '+ Etiket ekle',
+                        decoration: InputDecoration(
+                          hintText: l10n.tr('+ Etiket', '+ Tag'),
                           isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
+                          contentPadding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 8,
                           ),
@@ -367,8 +371,8 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
                 TextField(
                   controller: _notesController,
                   maxLines: 3,
-                  decoration: const InputDecoration(
-                    labelText: 'Fatura / Kurulum Notları',
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Notlar', 'Notes'),
                     alignLabelWithHint: true,
                   ),
                 ),

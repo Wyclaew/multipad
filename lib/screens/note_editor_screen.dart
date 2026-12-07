@@ -293,8 +293,8 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
                     filled: false,
                   ),
                 ),
-                const SizedBox(height: 8),
                 FolderSelector(
+                  padding: const EdgeInsets.only(top: 8),
                   selectedFolderId: _folderId,
                   onChanged: (v) => setState(() => _folderId = v),
                 ),
@@ -316,7 +316,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
                       child: TextField(
                         controller: _tagInputController,
                         decoration: InputDecoration(
-                          hintText: l10n.tr('+ Etiket ekle', '+ Add tag'),
+                          hintText: l10n.tr('+ Etiket', '+ Tag'),
                           isDense: true,
                           contentPadding: const EdgeInsets.symmetric(
                             horizontal: 10,
@@ -344,7 +344,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
                           ButtonSegment(
                             value: true,
                             icon: const Icon(Icons.checklist, size: 16),
-                            label: Text(l10n.tr('Önizle / Liste', 'Preview')),
+                            label: Text(l10n.tr('Önizle', 'Preview')),
                           ),
                         ],
                         selected: {_isPreviewMode},
@@ -416,8 +416,8 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
                     keyboardType: TextInputType.multiline,
                     decoration: InputDecoration(
                       hintText: l10n.tr(
-                        'Şifreli not içeriğinizi yazın... (- [ ] yapılacak listesi, # başlık, ```kod``` desteklenir)',
-                        'Write encrypted note... (supports - [ ] checklists, # headings, ```code```)',
+                        'Notunuzu yazın...',
+                        'Write your note...',
                       ),
                       border: InputBorder.none,
                       enabledBorder: InputBorder.none,

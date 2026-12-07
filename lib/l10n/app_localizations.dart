@@ -54,12 +54,12 @@ class AppLocalizations {
   String get logout => tr('Çıkış Yap', 'Sign Out');
   String get audit => tr('Güvenlik Denetimi', 'Security Audit');
   String get trash => tr('Çöp Kutusu', 'Trash');
-  String get backup => tr('Yedekleme ve Geri Yükleme', 'Backup & Restore');
-  String get importPasswords =>
-      tr('Diğer Yöneticilerden İçe Aktar', 'Import Passwords');
+  String get backup => tr('Yedekleme', 'Backup');
+  String get importPasswords => tr('İçe Aktar', 'Import');
   String get devicePairing => tr('Cihaz Eşleştirme', 'Device Pairing');
   String get authenticator => tr('2FA Kodları', '2FA Authenticator');
-  String get securityLogs => tr('Güvenlik Olay Günlüğü', 'Security Event Log');
+  String get securityLogs => tr('Güvenlik Günlüğü', 'Security Log');
+  String get helpFaq => tr('Yardım & SSS', 'Help & FAQ');
   String get conflictsTitle =>
       tr('Senkronizasyon Çakışmaları', 'Sync Conflicts');
 
@@ -98,16 +98,16 @@ class AppLocalizations {
 
   // M4 Localization additions
   String get autoCheckUpdatesTitle => tr(
-        'Başlangıçta Otomatik Güncelleme Denetimi',
-        'Auto-Check Updates on Startup',
+        'Otomatik Güncelleme Kontrolü',
+        'Auto-Check Updates',
       );
   String get autoCheckUpdatesSubtitle => tr(
-        'Kasa açıldığında arka planda yeni sürümü sessizce kontrol eder',
-        'Silently checks for new releases after vault unlock',
+        'Açılışta yeni sürümü kontrol eder',
+        'Checks for updates on startup',
       );
-  String get attachFile => tr('Dosya / Belge Ekle', 'Attach File');
+  String get attachFile => tr('Dosya Ekle', 'Attach File');
   String get exportFile => tr('Dışa Aktar', 'Export');
-  String get hibpCheckLabel => tr('Sızıntı Kontrolü (HIBP)', 'Breach Check (HIBP)');
+  String get hibpCheckLabel => tr('Sızıntı Kontrolü', 'Breach Check');
   String get addPasskey => tr('Passkey Ekle', 'Add Passkey');
   String get createBackupTitle =>
       tr('Şifreli Yedek Oluştur (Dışa Aktar)', 'Create Encrypted Backup (Export)');

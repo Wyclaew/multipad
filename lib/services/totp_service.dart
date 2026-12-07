@@ -140,21 +140,17 @@ class TotpService {
     final secret = normalizeBase32(uri.queryParameters['secret'] ?? '');
     if (secret.isEmpty || decodeBase32(secret).isEmpty) return null;
 
-    final rawPath = uri.pathSegments.isNotEmpty
-        ? uri.pathSegments.join('/')
-        : uri.path.replaceFirst(RegExp(r'^/+'), '');
-    final decodedLabel = _safeUriDecode(rawPath);
-
-    String issuerFromLabel = '';
-    String accountName = decodedLabel;
-    final colonIdx = decodedLabel.indexOf(':');
-    if (colonIdx >= 0) {
-      issuerFromLabel = decodedLabel.substring(0, colonIdx).trim();
-      accountName = decodedLabel.substring(colonIdx + 1).trim();
-    }
+    // Note: Uri.pathSegments already percent-decodes each segment once.
+    // Never decode pathSegments a second time (which corrupts literal '%' characters).
+    final decodedLabel = uri.pathSegments.isNotEmpty
+        ? uri.pathSegments.join('/').trim()
+        : _safeUriDecode(uri.path.replaceFirst(RegExp(r'^/+'), '')).trim();
 
     final issuerParam = (uri.queryParameters['issuer'] ?? '').trim();
-    final issuer = issuerParam.isNotEmpty ? issuerParam : issuerFromLabel;
+    final normalized = normalizeIssuerAndAccount(
+      rawIssuer: issuerParam,
+      rawLabelOrAccount: decodedLabel,
+    );
 
     final rawPeriod = int.tryParse(uri.queryParameters['period'] ?? '') ?? 30;
     final period = rawPeriod > 0 && rawPeriod <= 3600 ? rawPeriod : 30;
@@ -168,12 +164,485 @@ class TotpService {
 
     return ParsedOtpAuthUri(
       secret: secret,
-      issuer: issuer,
-      accountName: accountName,
+      issuer: normalized.issuer,
+      accountName: normalized.accountName,
       period: period,
       digits: digits,
       algorithm: algorithm,
     );
+  }
+
+  static const Map<String, String> _canonicalPlatformByKey = {
+    'google': 'Google',
+    'google.com': 'Google',
+    'accounts.google.com': 'Google',
+    'gmail': 'Google',
+    'gmail.com': 'Google',
+    'youtube': 'YouTube',
+    'youtube.com': 'YouTube',
+    'microsoft': 'Microsoft',
+    'microsoft.com': 'Microsoft',
+    'microsoftonline': 'Microsoft',
+    'microsoftonline.com': 'Microsoft',
+    'login.microsoftonline.com': 'Microsoft',
+    'login.live.com': 'Microsoft',
+    'account.microsoft.com': 'Microsoft',
+    'live.com': 'Microsoft',
+    'office365': 'Microsoft',
+    'office.com': 'Microsoft',
+    'azure': 'Microsoft Azure',
+    'azure.com': 'Microsoft Azure',
+    'instagram': 'Instagram',
+    'instagram.com': 'Instagram',
+    'github': 'GitHub',
+    'github.com': 'GitHub',
+    'gitlab': 'GitLab',
+    'gitlab.com': 'GitLab',
+    'bitbucket': 'Bitbucket',
+    'bitbucket.org': 'Bitbucket',
+    'discord': 'Discord',
+    'discord.com': 'Discord',
+    'discordapp.com': 'Discord',
+    'twitter': 'Twitter',
+    'twitter.com': 'Twitter',
+    'x.com': 'X',
+    'facebook': 'Facebook',
+    'facebook.com': 'Facebook',
+    'meta.com': 'Meta',
+    'whatsapp': 'WhatsApp',
+    'whatsapp.com': 'WhatsApp',
+    'linkedin': 'LinkedIn',
+    'linkedin.com': 'LinkedIn',
+    'reddit': 'Reddit',
+    'reddit.com': 'Reddit',
+    'amazon': 'Amazon',
+    'amazon.com': 'Amazon',
+    'aws': 'AWS',
+    'aws.amazon.com': 'AWS',
+    'signin.aws.amazon.com': 'AWS',
+    'amazon web services': 'AWS',
+    'apple': 'Apple',
+    'apple.com': 'Apple',
+    'id.apple.com': 'Apple',
+    'icloud': 'Apple',
+    'icloud.com': 'Apple',
+    'paypal': 'PayPal',
+    'paypal.com': 'PayPal',
+    'stripe': 'Stripe',
+    'stripe.com': 'Stripe',
+    'cloudflare': 'Cloudflare',
+    'cloudflare.com': 'Cloudflare',
+    'digitalocean': 'DigitalOcean',
+    'digitalocean.com': 'DigitalOcean',
+    'proton': 'Proton',
+    'proton.me': 'Proton',
+    'protonmail': 'Proton',
+    'protonmail.com': 'Proton',
+    'bitwarden': 'Bitwarden',
+    'bitwarden.com': 'Bitwarden',
+    'dropbox': 'Dropbox',
+    'dropbox.com': 'Dropbox',
+    'openai': 'OpenAI',
+    'openai.com': 'OpenAI',
+    'auth0.openai.com': 'OpenAI',
+    'chatgpt.com': 'OpenAI',
+    'anthropic': 'Anthropic',
+    'anthropic.com': 'Anthropic',
+    'claude.ai': 'Claude',
+    'steam': 'Steam',
+    'steampowered.com': 'Steam',
+    'twitch': 'Twitch',
+    'twitch.tv': 'Twitch',
+    'binance': 'Binance',
+    'binance.com': 'Binance',
+    'coinbase': 'Coinbase',
+    'coinbase.com': 'Coinbase',
+    'kraken': 'Kraken',
+    'kraken.com': 'Kraken',
+    'slack': 'Slack',
+    'slack.com': 'Slack',
+    'notion': 'Notion',
+    'notion.so': 'Notion',
+    'figma': 'Figma',
+    'figma.com': 'Figma',
+    'vercel': 'Vercel',
+    'vercel.com': 'Vercel',
+    'supabase': 'Supabase',
+    'supabase.com': 'Supabase',
+    'npmjs.com': 'npm',
+    'npm': 'npm',
+    'docker': 'Docker',
+    'docker.com': 'Docker',
+    'wordpress': 'WordPress',
+    'wordpress.com': 'WordPress',
+    'epicgames': 'Epic Games',
+    'epicgames.com': 'Epic Games',
+    'epic games': 'Epic Games',
+    'ubisoft': 'Ubisoft',
+    'ubisoft.com': 'Ubisoft',
+    'riotgames': 'Riot Games',
+    'riotgames.com': 'Riot Games',
+    'playstation': 'PlayStation',
+    'playstation.com': 'PlayStation',
+    'sonyentertainmentnetwork.com': 'PlayStation',
+    'nintendo': 'Nintendo',
+    'nintendo.com': 'Nintendo',
+    'netflix': 'Netflix',
+    'netflix.com': 'Netflix',
+    'spotify': 'Spotify',
+    'spotify.com': 'Spotify',
+    'adobe': 'Adobe',
+    'adobe.com': 'Adobe',
+    'tiktok': 'TikTok',
+    'tiktok.com': 'TikTok',
+    'snapchat': 'Snapchat',
+    'snapchat.com': 'Snapchat',
+    'telegram': 'Telegram',
+    'telegram.org': 'Telegram',
+    'zoom': 'Zoom',
+    'zoom.us': 'Zoom',
+    'shopify': 'Shopify',
+    'shopify.com': 'Shopify',
+    'heroku': 'Heroku',
+    'heroku.com': 'Heroku',
+    'netlify': 'Netlify',
+    'netlify.com': 'Netlify',
+    'ebay': 'eBay',
+    'ebay.com': 'eBay',
+    'turkiye.gov.tr': 'e-Devlet',
+    'giris.turkiye.gov.tr': 'e-Devlet',
+    'trendyol': 'Trendyol',
+    'trendyol.com': 'Trendyol',
+    'hepsiburada': 'Hepsiburada',
+    'hepsiburada.com': 'Hepsiburada',
+    'sahibinden': 'Sahibinden',
+    'sahibinden.com': 'Sahibinden',
+    'papara': 'Papara',
+    'papara.com': 'Papara',
+    'garantibbva.com.tr': 'Garanti BBVA',
+    'isbank.com.tr': 'İş Bankası',
+    'akbank.com': 'Akbank',
+    'yapikredi.com.tr': 'Yapı Kredi',
+    'enpara.com': 'Enpara',
+  };
+
+  static const Set<String> _genericEmailDomains = {
+    'gmail.com',
+    'googlemail.com',
+    'outlook.com',
+    'hotmail.com',
+    'hotmail.com.tr',
+    'live.com',
+    'msn.com',
+    'yahoo.com',
+    'yahoo.co.uk',
+    'icloud.com',
+    'me.com',
+    'mac.com',
+    'proton.me',
+    'protonmail.com',
+    'protonmail.ch',
+    'pm.me',
+    'yandex.com',
+    'yandex.ru',
+    'mail.com',
+    'aol.com',
+    'gmx.com',
+    'gmx.net',
+    'zoho.com',
+    'tutanota.com',
+    'tuta.io',
+    'fastmail.com',
+    'hey.com',
+    'example.com',
+    'example.org',
+    'example.net',
+    'test.com',
+    'invalid',
+    'localhost',
+  };
+
+  static const Set<String> _authSubdomainPrefixes = {
+    'www',
+    'm',
+    'mobile',
+    'login',
+    'signin',
+    'sign-in',
+    'auth',
+    'auth0',
+    'accounts',
+    'account',
+    'sso',
+    'id',
+    'identity',
+    'my',
+    'app',
+    'web',
+    'portal',
+    'dash',
+    'dashboard',
+    'cloud',
+    'vault',
+    'store',
+    'hub',
+    'giris',
+    'console',
+    'admin',
+    'secure',
+    'oauth',
+    '2fa',
+    'mfa',
+  };
+
+  static const Set<String> _multiPartPublicSuffixes = {
+    'com.tr',
+    'org.tr',
+    'net.tr',
+    'gov.tr',
+    'edu.tr',
+    'bel.tr',
+    'k12.tr',
+    'co.uk',
+    'org.uk',
+    'ac.uk',
+    'gov.uk',
+    'com.au',
+    'net.au',
+    'org.au',
+    'co.jp',
+    'ne.jp',
+    'or.jp',
+    'com.br',
+    'com.mx',
+    'com.cn',
+    'co.in',
+    'co.kr',
+    'co.za',
+    'co.nz',
+    'com.sg',
+    'com.hk',
+    'com.tw',
+  };
+
+  /// Splits raw 2FA issuer & label/account strings across common provider formats
+  /// (`Issuer:account`, `Issuer (account)`, `Issuer - account`, URLs/hostnames, and
+  /// non-generic email domains) into clean canonical platform + account names.
+  static ({String issuer, String accountName}) normalizeIssuerAndAccount({
+    String rawIssuer = '',
+    String rawLabelOrAccount = '',
+  }) {
+    String issuer = rawIssuer.trim();
+    String account = rawLabelOrAccount.trim();
+
+    if (account.isNotEmpty) {
+      final split = _splitLabelIntoIssuerAndAccount(account);
+      if (split != null) {
+        final labelIssuer = split.issuer;
+        final labelAccount = split.account;
+        if (issuer.isEmpty) {
+          issuer = labelIssuer;
+          account = labelAccount;
+        } else {
+          final normParam = normalizePlatformName(issuer).toLowerCase();
+          final normLabel = normalizePlatformName(labelIssuer).toLowerCase();
+          if (normParam == normLabel ||
+              labelIssuer.toLowerCase() == issuer.toLowerCase()) {
+            account = labelAccount;
+          }
+        }
+      }
+    }
+
+    if (issuer.isNotEmpty) {
+      issuer = normalizePlatformName(issuer);
+    }
+
+    // If issuer is still empty, infer canonical platform from non-generic email domain
+    if (issuer.isEmpty && account.isNotEmpty) {
+      final inferred = _inferPlatformFromEmail(account);
+      if (inferred.isNotEmpty) {
+        issuer = inferred;
+      }
+    }
+
+    // Avoid duplicating account == issuer when label only contained the platform name
+    if (issuer.isNotEmpty &&
+        account.isNotEmpty &&
+        !account.contains('@') &&
+        normalizePlatformName(account).toLowerCase() == issuer.toLowerCase()) {
+      account = '';
+    }
+
+    return (issuer: issuer, accountName: account);
+  }
+
+  /// Normalizes a raw issuer, URL, or hostname into a clean human-readable platform name.
+  static String normalizePlatformName(String raw) {
+    final trimmed = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (trimmed.isEmpty) return '';
+
+    final lowerExact = trimmed.toLowerCase();
+    final directHit = _canonicalPlatformByKey[lowerExact];
+    if (directHit != null) return directHit;
+
+    // Detect URL or hostname (contains scheme or dot without whitespace)
+    final looksLikeUrlOrHost = lowerExact.startsWith('http://') ||
+        lowerExact.startsWith('https://') ||
+        (!trimmed.contains(' ') &&
+            !trimmed.contains('@') &&
+            trimmed.contains('.') &&
+            RegExp(r'^[a-z0-9.\-:\/?=#_%]+$', caseSensitive: false)
+                .hasMatch(trimmed));
+
+    if (looksLikeUrlOrHost) {
+      final host = _extractNormalizedHost(trimmed);
+      if (host.isNotEmpty) {
+        final exactHostHit = _canonicalPlatformByKey[host];
+        if (exactHostHit != null) return exactHostHit;
+
+        final strippedHost = _stripAuthSubdomains(host);
+        final strippedHit = _canonicalPlatformByKey[strippedHost];
+        if (strippedHit != null) return strippedHit;
+
+        final rootDomain = _extractRegistrableDomain(strippedHost);
+        final rootHit = _canonicalPlatformByKey[rootDomain];
+        if (rootHit != null) return rootHit;
+
+        final sld = _extractPrimaryLabel(rootDomain);
+        if (sld.isNotEmpty) {
+          final sldHit = _canonicalPlatformByKey[sld];
+          if (sldHit != null) return sldHit;
+          return _humanizeToken(sld);
+        }
+      }
+    }
+
+    return trimmed;
+  }
+
+  static ({String issuer, String account})? _splitLabelIntoIssuerAndAccount(
+    String label,
+  ) {
+    // 1. Issuer:account (skipping URL scheme '://' and port digits after host)
+    final colonIdx = _findLabelColonSeparator(label);
+    if (colonIdx > 0 && colonIdx < label.length - 1) {
+      final left = label.substring(0, colonIdx).trim();
+      final right = label.substring(colonIdx + 1).trim();
+      if (left.isNotEmpty && right.isNotEmpty) {
+        return (issuer: left, account: right);
+      }
+    }
+
+    // 2. Issuer (account)
+    final parenMatch = RegExp(r'^(.+?)\s*\(([^()]+)\)\s*$').firstMatch(label);
+    if (parenMatch != null) {
+      final left = parenMatch.group(1)!.trim();
+      final inner = parenMatch.group(2)!.trim();
+      if (left.isNotEmpty && inner.isNotEmpty) {
+        return (issuer: left, account: inner);
+      }
+    }
+
+    // 3. Issuer - account / Issuer – account / Issuer — account / Issuer | account
+    final sepMatch =
+        RegExp(r'^(.+?)\s+(?:[-–—|])\s+(.+)$').firstMatch(label);
+    if (sepMatch != null) {
+      final left = sepMatch.group(1)!.trim();
+      final right = sepMatch.group(2)!.trim();
+      if (left.isNotEmpty && right.isNotEmpty) {
+        return (issuer: left, account: right);
+      }
+    }
+
+    return null;
+  }
+
+  static int _findLabelColonSeparator(String label) {
+    int start = 0;
+    final lower = label.toLowerCase();
+    if (lower.startsWith('https://')) {
+      start = 8;
+    } else if (lower.startsWith('http://')) {
+      start = 7;
+    }
+    for (int i = start; i < label.length; i++) {
+      if (label[i] == ':') {
+        // Ignore '://'
+        if (i + 2 < label.length &&
+            label[i + 1] == '/' &&
+            label[i + 2] == '/') {
+          continue;
+        }
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  static String _inferPlatformFromEmail(String account) {
+    final trimmed = account.trim();
+    final atIdx = trimmed.lastIndexOf('@');
+    if (atIdx <= 0 || atIdx >= trimmed.length - 1) return '';
+    final domain = trimmed.substring(atIdx + 1).trim().toLowerCase();
+    if (domain.isEmpty || !domain.contains('.') || domain.contains(' ')) {
+      return '';
+    }
+    final rootDomain = _extractRegistrableDomain(_stripAuthSubdomains(domain));
+    if (_genericEmailDomains.contains(domain) ||
+        _genericEmailDomains.contains(rootDomain)) {
+      return '';
+    }
+    return normalizePlatformName(domain);
+  }
+
+  static String _extractNormalizedHost(String raw) {
+    final cleaned = raw.trim().toLowerCase();
+    final candidate =
+        cleaned.contains('://') ? cleaned : 'https://$cleaned';
+    final uri = Uri.tryParse(candidate);
+    final host = (uri?.host ?? '').trim().toLowerCase();
+    if (host.isEmpty || !host.contains('.')) return '';
+    return host.endsWith('.') ? host.substring(0, host.length - 1) : host;
+  }
+
+  static String _stripAuthSubdomains(String host) {
+    final parts = host.split('.').where((p) => p.isNotEmpty).toList();
+    while (parts.length > 2 && _authSubdomainPrefixes.contains(parts.first)) {
+      parts.removeAt(0);
+    }
+    return parts.join('.');
+  }
+
+  static String _extractRegistrableDomain(String host) {
+    final parts = host.split('.').where((p) => p.isNotEmpty).toList();
+    if (parts.length <= 2) return host;
+    final lastTwo = '${parts[parts.length - 2]}.${parts.last}';
+    if (_multiPartPublicSuffixes.contains(lastTwo) && parts.length >= 3) {
+      return '${parts[parts.length - 3]}.$lastTwo';
+    }
+    return lastTwo;
+  }
+
+  static String _extractPrimaryLabel(String domain) {
+    final parts = domain.split('.').where((p) => p.isNotEmpty).toList();
+    if (parts.isEmpty) return '';
+    if (parts.length >= 3) {
+      final lastTwo = '${parts[parts.length - 2]}.${parts.last}';
+      if (_multiPartPublicSuffixes.contains(lastTwo)) {
+        return parts[parts.length - 3];
+      }
+    }
+    return parts.first;
+  }
+
+  static String _humanizeToken(String token) {
+    final words = token
+        .split(RegExp(r'[-_]+'))
+        .where((w) => w.isNotEmpty)
+        .map((w) => w[0].toUpperCase() + w.substring(1).toLowerCase())
+        .toList();
+    return words.join(' ');
   }
 
   /// Builds a canonical `otpauth://totp/...` URI from parameters.

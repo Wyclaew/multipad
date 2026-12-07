@@ -351,7 +351,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "SRC_EXT=\"${PROJECT_DIR}/../extension\"\nDST_EXT=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/extension\"\nif [ -d \"$SRC_EXT\" ]; then\n  rm -rf \"$DST_EXT\"\n  mkdir -p \"$DST_EXT/icons\"\n  for f in manifest.json background.js content.js popup.html popup.css popup.js multipad-firefox.xpi multipad-extension.zip; do\n    if [ -f \"$SRC_EXT/$f\" ]; then\n      cp \"$SRC_EXT/$f\" \"$DST_EXT/$f\"\n    fi\n  done\n  if [ -d \"$SRC_EXT/icons\" ]; then\n    cp \"$SRC_EXT/icons/\"*.png \"$DST_EXT/icons/\" 2>/dev/null || true\n  fi\nfi\n";
+			shellScript = "SRC_EXT=\"${PROJECT_DIR}/../extension\"\nDST_EXT=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/extension\"\nif [ -d \"$SRC_EXT\" ]; then\n  rm -rf \"$DST_EXT\"\n  mkdir -p \"$DST_EXT/icons\"\n  for f in manifest.json background.js content.js popup.html popup.css popup.js multipad-firefox.xpi multipad-extension.zip; do\n    if [ -f \"$SRC_EXT/$f\" ]; then\n      cp \"$SRC_EXT/$f\" \"$DST_EXT/$f\"\n    fi\n  done\n  if [ -d \"$SRC_EXT/icons\" ]; then\n    cp \"$SRC_EXT/icons/\"*.png \"$DST_EXT/icons/\" 2>/dev/null || true\n  fi\nfi\nBUILD_ROOT_DIR=\"${PROJECT_DIR}/../build\"\nif [ -d \"$BUILD_ROOT_DIR\" ]; then\n  touch \"$BUILD_ROOT_DIR/.metadata_never_index\" 2>/dev/null || true\nfi\n";
 		};
 		3399D490228B24CF009A79C7 /* ShellScript */ = {
 			isa = PBXShellScriptBuildPhase;

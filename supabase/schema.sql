@@ -132,3 +132,149 @@ create policy "Users can delete own vault attachments"
   using (auth.uid() = user_id);
 
 alter publication supabase_realtime add table public.vault_attachments;
+
+-- 7. Connected Devices & Per-Device Session Management
+create table if not exists public.user_devices (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users on delete cascade not null,
+  device_id text not null,
+  session_id uuid,
+  device_name text not null,
+  platform text not null,
+  app_version text not null default '',
+  is_revoked boolean not null default false,
+  revoked_at timestamp with time zone,
+  last_seen_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  unique (user_id, device_id)
+);
+
+create index if not exists idx_user_devices_user on public.user_devices(user_id, last_seen_at desc);
+
+alter table public.user_devices enable row level security;
+
+create policy "Users can read own devices"
+  on public.user_devices for select
+  using (auth.uid() = user_id);
+
+create policy "Users can insert own devices"
+  on public.user_devices for insert
+  with check (auth.uid() = user_id);
+
+create policy "Users can update own devices"
+  on public.user_devices for update
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+create policy "Users can delete own devices"
+  on public.user_devices for delete
+  using (auth.uid() = user_id);
+
+-- Hardened SECURITY DEFINER RPC: registers/updates current device and binds server-derived JWT session_id.
+create or replace function public.register_user_device(
+  p_device_id text,
+  p_device_name text,
+  p_platform text,
+  p_app_version text default ''
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_session_id uuid;
+begin
+  if v_uid is null then
+    raise exception 'Not authenticated';
+  end if;
+  if p_device_id is null or length(trim(p_device_id)) = 0 then
+    raise exception 'Invalid device_id';
+  end if;
+
+  begin
+    v_session_id := nullif(auth.jwt()->>'session_id', '')::uuid;
+  exception when others then
+    v_session_id := null;
+  end;
+
+  insert into public.user_devices (
+    user_id, device_id, session_id, device_name, platform, app_version,
+    is_revoked, revoked_at, last_seen_at
+  )
+  values (
+    v_uid,
+    trim(p_device_id),
+    v_session_id,
+    coalesce(nullif(trim(p_device_name), ''), 'MultiPad Device'),
+    coalesce(nullif(trim(p_platform), ''), 'unknown'),
+    coalesce(trim(p_app_version), ''),
+    false,
+    null,
+    timezone('utc'::text, now())
+  )
+  on conflict (user_id, device_id) do update
+    set session_id = excluded.session_id,
+        device_name = excluded.device_name,
+        platform = excluded.platform,
+        app_version = excluded.app_version,
+        is_revoked = false,
+        revoked_at = null,
+        last_seen_at = timezone('utc'::text, now());
+end;
+$$;
+
+grant execute on function public.register_user_device(text, text, text, text) to authenticated;
+
+-- Hardened SECURITY DEFINER RPC: revokes a specific device owned by auth.uid() and best-effort removes its auth.sessions row.
+create or replace function public.revoke_user_session(target_device_id text)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_target_session_id uuid;
+  v_updated integer := 0;
+begin
+  if v_uid is null then
+    raise exception 'Not authenticated';
+  end if;
+  if target_device_id is null or length(trim(target_device_id)) = 0 then
+    return false;
+  end if;
+
+  select session_id into v_target_session_id
+  from public.user_devices
+  where user_id = v_uid
+    and device_id = trim(target_device_id)
+  limit 1;
+
+  update public.user_devices
+  set is_revoked = true,
+      revoked_at = timezone('utc'::text, now())
+  where user_id = v_uid
+    and device_id = trim(target_device_id);
+
+  get diagnostics v_updated = row_count;
+
+  if v_target_session_id is not null then
+    begin
+      delete from auth.sessions
+      where id = v_target_session_id
+        and user_id = v_uid;
+    exception when others then
+      -- Best-effort: is_revoked = true guarantees client-side revocation even if auth.sessions delete is restricted.
+      null;
+    end;
+  end if;
+
+  return v_updated > 0;
+end;
+$$;
+
+grant execute on function public.revoke_user_session(text) to authenticated;
+
+alter publication supabase_realtime add table public.user_devices;

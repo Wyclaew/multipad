@@ -120,10 +120,7 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
   }
 
   Future<void> _openPasswordGenerator() async {
-    final generated = await showDialog<String>(
-      context: context,
-      builder: (_) => const PasswordGeneratorDialog(),
-    );
+    final generated = await PasswordGeneratorDialog.show(context);
     if (generated != null && generated.isNotEmpty) {
       setState(() => _passwordController.text = generated);
     }
@@ -248,13 +245,13 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                 TextField(
                   controller: _titleController,
                   onChanged: (_) => setState(() {}),
-                  decoration: const InputDecoration(
-                    labelText: 'Ağ Başlığı (örn. Ev Wi-Fi, Ofis)',
-                    prefixIcon: Icon(Icons.wifi),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Başlık', 'Title'),
+                    prefixIcon: const Icon(Icons.wifi),
                   ),
                 ),
-                const SizedBox(height: 12),
                 FolderSelector(
+                  padding: const EdgeInsets.only(top: 12),
                   selectedFolderId: _folderId,
                   onChanged: (v) => setState(() => _folderId = v),
                 ),
@@ -263,7 +260,7 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                   controller: _ssidController,
                   onChanged: (_) => setState(() {}),
                   decoration: InputDecoration(
-                    labelText: 'Ağ Adı (SSID)',
+                    labelText: l10n.tr('Ağ Adı', 'Network Name'),
                     prefixIcon: const Icon(Icons.router_outlined),
                     suffixIcon: IconButton(
                       icon: const Icon(Icons.copy),
@@ -278,14 +275,20 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                 const SizedBox(height: 16),
                 DropdownButtonFormField<String>(
                   initialValue: _security,
-                  decoration: const InputDecoration(
-                    labelText: 'Güvenlik Protokolü',
-                    prefixIcon: Icon(Icons.shield_outlined),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Güvenlik', 'Security'),
+                    prefixIcon: const Icon(Icons.shield_outlined),
                   ),
-                  items: const [
-                    DropdownMenuItem(value: 'WPA', child: Text('WPA / WPA2 / WPA3')),
-                    DropdownMenuItem(value: 'WEP', child: Text('WEP (Eski)')),
-                    DropdownMenuItem(value: 'nopass', child: Text('Şifresiz (Açık Ağ)')),
+                  items: [
+                    const DropdownMenuItem(
+                      value: 'WPA',
+                      child: Text('WPA / WPA2 / WPA3'),
+                    ),
+                    const DropdownMenuItem(value: 'WEP', child: Text('WEP')),
+                    DropdownMenuItem(
+                      value: 'nopass',
+                      child: Text(l10n.tr('Şifresiz', 'Open')),
+                    ),
                   ],
                   onChanged: (val) {
                     if (val != null) setState(() => _security = val);
@@ -298,7 +301,7 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                     obscureText: _obscurePassword,
                     onChanged: (_) => setState(() {}),
                     decoration: InputDecoration(
-                      labelText: 'Wi-Fi Parolası',
+                      labelText: l10n.tr('Parola', 'Password'),
                       prefixIcon: const Icon(Icons.lock_outline),
                       suffixIcon: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -323,7 +326,7 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                               if (_passwordController.text.isNotEmpty) {
                                 _copyField(
                                   _passwordController.text,
-                                  'Wi-Fi Parolası',
+                                  l10n.tr('Wi-Fi Parolası', 'Wi-Fi Password'),
                                 );
                               }
                             },
@@ -336,7 +339,7 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                 const SizedBox(height: 8),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Gizli Ağ (Hidden SSID)'),
+                  title: Text(l10n.tr('Gizli Ağ', 'Hidden Network')),
                   value: _hidden,
                   onChanged: (v) => setState(() => _hidden = v),
                 ),
@@ -348,7 +351,7 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                       child: Column(
                         children: [
                           Text(
-                            l10n.tr('QR Kod ile Wi-Fi Paylaş', 'Share Wi-Fi via QR'),
+                            l10n.tr('Wi-Fi QR Kodu', 'Wi-Fi QR Code'),
                             style: theme.textTheme.titleSmall?.copyWith(
                               fontWeight: FontWeight.bold,
                             ),
@@ -365,15 +368,6 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                               size: 170,
                               backgroundColor: Colors.white,
                             ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            l10n.tr(
-                              'Misafirler telefon kamerasıyla okutup doğrudan bağlanabilir.',
-                              'Guests can scan this QR code with their phone camera to join.',
-                            ),
-                            textAlign: TextAlign.center,
-                            style: TextStyle(fontSize: 12, color: theme.hintColor),
                           ),
                         ],
                       ),
@@ -397,10 +391,10 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                       width: 150,
                       child: TextField(
                         controller: _tagInputController,
-                        decoration: const InputDecoration(
-                          hintText: '+ Etiket ekle',
+                        decoration: InputDecoration(
+                          hintText: l10n.tr('+ Etiket', '+ Tag'),
                           isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
+                          contentPadding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 8,
                           ),
@@ -414,8 +408,8 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
                 TextField(
                   controller: _notesController,
                   maxLines: 3,
-                  decoration: const InputDecoration(
-                    labelText: 'Modem Arayüzü / Notlar',
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Notlar', 'Notes'),
                     alignLabelWithHint: true,
                   ),
                 ),

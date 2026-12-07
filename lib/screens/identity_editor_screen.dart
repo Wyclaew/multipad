@@ -259,22 +259,22 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
               children: [
                 TextField(
                   controller: _titleController,
-                  decoration: const InputDecoration(
-                    labelText: 'Belge Başlığı (örn. T.C. Kimlik, Pasaport, Ehliyet)',
-                    prefixIcon: Icon(Icons.badge_outlined),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Belge Başlığı', 'Document Title'),
+                    prefixIcon: const Icon(Icons.badge_outlined),
                   ),
                 ),
-                const SizedBox(height: 12),
                 FolderSelector(
+                  padding: const EdgeInsets.only(top: 12),
                   selectedFolderId: _folderId,
                   onChanged: (v) => setState(() => _folderId = v),
                 ),
                 const SizedBox(height: 16),
                 TextField(
                   controller: _fullNameController,
-                  decoration: const InputDecoration(
-                    labelText: 'Ad Soyad',
-                    prefixIcon: Icon(Icons.person_outline),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Ad Soyad', 'Full Name'),
+                    prefixIcon: const Icon(Icons.person_outline),
                   ),
                 ),
                 const SizedBox(height: 16),
@@ -282,7 +282,7 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
                   controller: _idNumberController,
                   obscureText: _obscureNumber,
                   decoration: InputDecoration(
-                    labelText: 'Belge / Kimlik / Pasaport No',
+                    labelText: l10n.tr('Belge Numarası', 'Document Number'),
                     prefixIcon: const Icon(Icons.numbers),
                     suffixIcon: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -300,7 +300,10 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
                           icon: const Icon(Icons.copy),
                           onPressed: () {
                             if (_idNumberController.text.isNotEmpty) {
-                              _copyField(_idNumberController.text, 'Belge No');
+                              _copyField(
+                                _idNumberController.text,
+                                l10n.tr('Belge No', 'Document No'),
+                              );
                             }
                           },
                         ),
@@ -314,8 +317,9 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
                     Expanded(
                       child: TextField(
                         controller: _birthDateController,
-                        decoration: const InputDecoration(
-                          labelText: 'Doğum Tarihi (GG.AA.YYYY)',
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('Doğum Tarihi', 'Date of Birth'),
+                          hintText: l10n.tr('GG.AA.YYYY', 'DD.MM.YYYY'),
                         ),
                       ),
                     ),
@@ -323,7 +327,9 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
                     Expanded(
                       child: TextField(
                         controller: _nationalityController,
-                        decoration: const InputDecoration(labelText: 'Uyruk'),
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('Uyruk', 'Nationality'),
+                        ),
                       ),
                     ),
                   ],
@@ -334,8 +340,8 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
                     Expanded(
                       child: TextField(
                         controller: _issueDateController,
-                        decoration: const InputDecoration(
-                          labelText: 'Veriliş Tarihi',
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('Veriliş Tarihi', 'Issue Date'),
                         ),
                       ),
                     ),
@@ -344,8 +350,9 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
                       child: TextField(
                         controller: _expiryDateController,
                         onChanged: (_) => setState(() {}),
-                        decoration: const InputDecoration(
-                          labelText: 'Son Geçerlilik (YYYY-AA-GG)',
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('Son Geçerlilik', 'Expiry Date'),
+                          hintText: l10n.tr('YYYY-AA-GG', 'YYYY-MM-DD'),
                         ),
                       ),
                     ),
@@ -361,9 +368,9 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
                 const SizedBox(height: 16),
                 TextField(
                   controller: _authorityController,
-                  decoration: const InputDecoration(
-                    labelText: 'Veren Makam / Nüfus Müdürlüğü',
-                    prefixIcon: Icon(Icons.account_balance_outlined),
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Veren Makam', 'Issuing Authority'),
+                    prefixIcon: const Icon(Icons.account_balance_outlined),
                   ),
                 ),
                 const SizedBox(height: 16),
@@ -383,10 +390,10 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
                       width: 150,
                       child: TextField(
                         controller: _tagInputController,
-                        decoration: const InputDecoration(
-                          hintText: '+ Etiket ekle',
+                        decoration: InputDecoration(
+                          hintText: l10n.tr('+ Etiket', '+ Tag'),
                           isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
+                          contentPadding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 8,
                           ),
@@ -400,8 +407,8 @@ class _IdentityEditorScreenState extends State<IdentityEditorScreen> {
                 TextField(
                   controller: _notesController,
                   maxLines: 3,
-                  decoration: const InputDecoration(
-                    labelText: 'Ek Notlar / Seri No / Adres',
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Notlar', 'Notes'),
                     alignLabelWithHint: true,
                   ),
                 ),

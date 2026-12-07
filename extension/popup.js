@@ -1,5 +1,5 @@
 // MultiPad Extension Popup Controller
-// MultiPad v1.5.0
+// MultiPad v1.6.0
 
 const EFF_WORDLIST = [
   'account', 'accurate', 'achieve', 'acoustic', 'acquire', 'action', 'active',
@@ -446,7 +446,7 @@ if (typeof document !== 'undefined') {
         chrome.runtime &&
         chrome.runtime.getManifest &&
         chrome.runtime.getManifest()?.version) ||
-      '1.5.0';
+      '1.6.0';
     if (footerVersion) {
       footerVersion.innerText = `MultiPad v${extVersion}`;
     }

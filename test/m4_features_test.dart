@@ -613,9 +613,7 @@ void main() {
       );
       await tester.pump();
 
-      await tester.drag(find.byType(ListView), const Offset(0, -450));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Add Passkey'));
+      await tester.tap(find.byTooltip('Add Passkey'));
       await tester.pumpAndSettle();
 
       await tester.enterText(

@@ -1,13 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'package:crypto/crypto.dart' as crypto_pkg;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:uuid/uuid.dart';
 import '../constants.dart';
 import '../main.dart' show rootNavigatorKey;
+import '../models/connected_device.dart';
 import '../services/biometric_service.dart';
+import '../services/brand_icon_service.dart';
 import '../services/crypto_service.dart';
 import '../services/native_bridge_service.dart';
 import '../services/offline_storage_service.dart';
@@ -71,8 +76,17 @@ class AuthProvider with ChangeNotifier {
   Timer? _resumeGraceTimer;
   Timer? _resumeFallbackTimer;
   String? _errorMessage;
+  bool _isDisposed = false;
+  bool _isInitialLocalStateLoaded = false;
+  bool _isBiometricUnlockInFlight = false;
+  int _sessionEpoch = 0;
+  Future<bool>? _cloudInitFuture;
+  String? _localDeviceId;
+  DateTime? _lastDeviceRegisterAt;
+  bool _isRevocationSignOutInFlight = false;
 
   VaultLockStatus get status => _status;
+  bool get isInitialLocalStateLoaded => _isInitialLocalStateLoaded;
   CryptoService get cryptoService => _cryptoService;
   bool get isUnlocked =>
       _status == VaultLockStatus.unlocked && _masterKey != null;
@@ -102,6 +116,184 @@ class AuthProvider with ChangeNotifier {
   bool get isAutoLockSuppressed =>
       _autoLockSuppressionDepth > 0 || _suppressUntilResumedCount > 0;
   String? get errorMessage => _errorMessage;
+  String? get localDeviceId => _localDeviceId;
+
+  static String get currentPlatformName {
+    if (kIsWeb) return 'web';
+    if (Platform.isMacOS) return 'macos';
+    if (Platform.isWindows) return 'windows';
+    if (Platform.isLinux) return 'linux';
+    if (Platform.isAndroid) return 'android';
+    if (Platform.isIOS) return 'ios';
+    return 'unknown';
+  }
+
+  static String get currentFriendlyDeviceName {
+    if (kIsWeb) return 'Web Browser';
+    final platformLabel = switch (currentPlatformName) {
+      'macos' => 'macOS',
+      'windows' => 'Windows',
+      'linux' => 'Linux',
+      'android' => 'Android',
+      'ios' => 'iOS',
+      _ => 'MultiPad',
+    };
+    if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+      try {
+        var host = Platform.localHostname.trim();
+        if (host.toLowerCase().endsWith('.local')) {
+          host = host.substring(0, host.length - 6);
+        }
+        if (host.isNotEmpty) {
+          return '$platformLabel • $host';
+        }
+      } catch (_) {}
+    }
+    return '$platformLabel Cihazı';
+  }
+
+  Future<String> getOrCreateLocalDeviceId() async {
+    if (_localDeviceId != null && _localDeviceId!.isNotEmpty) {
+      return _localDeviceId!;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    var existing = prefs.getString(AppConstants.keyLocalDeviceId)?.trim();
+    if (existing == null || existing.isEmpty) {
+      existing = const Uuid().v4();
+      await prefs.setString(AppConstants.keyLocalDeviceId, existing);
+    }
+    _localDeviceId = existing;
+    return existing;
+  }
+
+  /// Registers or refreshes the current device session in `public.user_devices`.
+  Future<void> registerCurrentDeviceSession({bool force = false}) async {
+    if (_isDisposed || _isDuressMode) return;
+    if (!SupabaseService.isInitialized || SupabaseService.currentUser == null) {
+      return;
+    }
+    final now = DateTime.now().toUtc();
+    if (!force &&
+        _lastDeviceRegisterAt != null &&
+        now.difference(_lastDeviceRegisterAt!) < const Duration(minutes: 5)) {
+      return;
+    }
+    try {
+      final deviceId = await getOrCreateLocalDeviceId();
+      final ok = await _supabaseService.registerCurrentDevice(
+        deviceId: deviceId,
+        deviceName: currentFriendlyDeviceName,
+        platform: currentPlatformName,
+        appVersion: AppConstants.appVersion,
+      );
+      if (ok) {
+        _lastDeviceRegisterAt = now;
+      }
+    } catch (e) {
+      debugPrint('registerCurrentDeviceSession warning: $e');
+    }
+  }
+
+  /// Verifies device is not revoked, and if still active registers/refreshes its heartbeat.
+  Future<void> _verifyActiveDeviceAndRegister({bool forceRegister = false}) async {
+    if (_isDisposed || _isDuressMode || !isUnlocked) return;
+    final revoked = await checkCurrentDeviceRevocation();
+    if (revoked || _isDisposed || !isUnlocked) return;
+    await registerCurrentDeviceSession(force: forceRegister);
+  }
+
+  /// Verifies whether this device was remotely revoked from another device.
+  /// If revoked, immediately signs out locally and clears keys.
+  Future<bool> checkCurrentDeviceRevocation() async {
+    if (_isDisposed || _isDuressMode || _isRevocationSignOutInFlight) {
+      return false;
+    }
+    if (!SupabaseService.isInitialized || SupabaseService.currentUser == null) {
+      return false;
+    }
+    try {
+      final deviceId = await getOrCreateLocalDeviceId();
+      final revoked = await _supabaseService.isDeviceRevoked(deviceId);
+      if (revoked) {
+        await handleRemoteDeviceRevocation();
+        return true;
+      }
+    } catch (e) {
+      debugPrint('checkCurrentDeviceRevocation notice: $e');
+    }
+    return false;
+  }
+
+  /// Invoked when Realtime or sync detects that this device's session was revoked.
+  Future<void> handleRemoteDeviceRevocation() async {
+    if (_isDisposed || _isRevocationSignOutInFlight) return;
+    _isRevocationSignOutInFlight = true;
+    try {
+      await _securityLogService.logEvent(
+        SecurityEventType.otherSessionsSignedOut,
+        'Bu cihazın oturumu başka bir cihaz tarafından sonlandırıldı.',
+        isWarning: true,
+      );
+      await logout();
+      _errorMessage =
+          'Bu cihazın oturumu başka bir cihaz tarafından sonlandırıldı. Tekrar giriş yapın.';
+      if (!_isDisposed) {
+        notifyListeners();
+      }
+    } finally {
+      _isRevocationSignOutInFlight = false;
+    }
+  }
+
+  /// Loads active connected devices for the current cloud account.
+  Future<({List<ConnectedDevice> devices, bool tableUnavailable})>
+      fetchConnectedDevices() async {
+    final currentId = await getOrCreateLocalDeviceId();
+    // Ensure current device appears even on first visit to Connected Devices screen
+    await registerCurrentDeviceSession(force: false);
+    final rows = await _supabaseService.fetchConnectedDevices();
+    if (rows == null) {
+      return (devices: const <ConnectedDevice>[], tableUnavailable: true);
+    }
+    final devices = rows
+        .map((r) => ConnectedDevice.fromMap(r, currentDeviceId: currentId))
+        .toList();
+    // Pin current device at the top of the list
+    devices.sort((a, b) {
+      if (a.isCurrentDevice && !b.isCurrentDevice) return -1;
+      if (!a.isCurrentDevice && b.isCurrentDevice) return 1;
+      return b.lastSeenAt.compareTo(a.lastSeenAt);
+    });
+    return (devices: devices, tableUnavailable: false);
+  }
+
+  /// Revokes a single connected device session by [targetDeviceId].
+  Future<bool> revokeSpecificDevice(String targetDeviceId) async {
+    _errorMessage = null;
+    try {
+      final currentId = await getOrCreateLocalDeviceId();
+      final ok = await _supabaseService.revokeDeviceSession(targetDeviceId);
+      if (!ok) {
+        _errorMessage = 'Cihaz oturumu bulunamadı veya zaten kapatılmış.';
+        notifyListeners();
+        return false;
+      }
+      await _securityLogService.logEvent(
+        SecurityEventType.otherSessionsSignedOut,
+        'Belirli bir cihazın oturumu sonlandırıldı.',
+      );
+      if (targetDeviceId == currentId) {
+        await logout();
+        return true;
+      }
+      notifyListeners();
+      return true;
+    } catch (e) {
+      _errorMessage = 'Cihaz oturumu kapatılamadı: $e';
+      notifyListeners();
+      return false;
+    }
+  }
 
   bool _isTwoFactorSignatureValid = true;
   bool get isTwoFactorSignatureValid => _isTwoFactorSignatureValid;
@@ -310,6 +502,7 @@ class AuthProvider with ChangeNotifier {
 
   @override
   void dispose() {
+    _isDisposed = true;
     _resumeGraceTimer?.cancel();
     _resumeFallbackTimer?.cancel();
     super.dispose();
@@ -323,17 +516,20 @@ class AuthProvider with ChangeNotifier {
     _preferArgon2id = prefs.getBool(AppConstants.keyPreferArgon2id) ?? true;
     _isQuickPinEnabled = prefs.getBool(AppConstants.keyQuickPinEnabled) ?? false;
     _isDuressEnabled = prefs.getBool(AppConstants.keyDuressEnabled) ?? false;
-    _failedAttempts = await _securityLogService.getFailedAttempts();
-    _biometricDisabledDueToFailures =
-        await _securityLogService.isBiometricTemporarilyDisabled();
     final lockoutIso = prefs.getString(AppConstants.keyLockoutUntilIso);
     _lockoutUntil = lockoutIso != null ? DateTime.tryParse(lockoutIso) : null;
     final lastVerifiedIso = prefs.getString(AppConstants.keyTwoFactorLastVerifiedIso);
     _twoFactorLastVerified = lastVerifiedIso != null ? DateTime.tryParse(lastVerifiedIso) : null;
     _twoFactorRepromptDays = prefs.getInt(AppConstants.keyTwoFactorRepromptDays) ?? 30;
 
-    // Enforce 2FA timestamp integrity verification
-    final isSignatureValid = await verifyTwoFactorTimestampIntegrity();
+    final securityChecks = await Future.wait<dynamic>([
+      _securityLogService.getFailedAttempts(),
+      _securityLogService.isBiometricTemporarilyDisabled(),
+      verifyTwoFactorTimestampIntegrity(),
+    ]);
+    _failedAttempts = securityChecks[0] as int;
+    _biometricDisabledDueToFailures = securityChecks[1] as bool;
+    final isSignatureValid = securityChecks[2] as bool;
     if (!isSignatureValid) {
       _twoFactorLastVerified = null;
     }
@@ -342,47 +538,80 @@ class AuthProvider with ChangeNotifier {
   Future<void> refreshSecurityState() async {
     final prefs = await SharedPreferences.getInstance();
     await _loadSecurityPreferences(prefs);
-    notifyListeners();
+    if (!_isDisposed) {
+      notifyListeners();
+    }
   }
 
   Future<void> checkInitialState() async {
-    final prefs = await SharedPreferences.getInstance();
+    final initialResults = await Future.wait<dynamic>([
+      SharedPreferences.getInstance(),
+      _biometricService.canCheckBiometrics(),
+      _biometricService.isBiometricUnlockEnabled(),
+    ]);
+    if (_isDisposed) return;
+
+    final prefs = initialResults[0] as SharedPreferences;
+    _canUseBiometrics = initialResults[1] as bool;
+    _isBiometricEnabled = initialResults[2] as bool;
+
     await _loadSecurityPreferences(prefs);
+    if (_isDisposed) return;
 
-    _canUseBiometrics = await _biometricService.canCheckBiometrics();
-    _isBiometricEnabled = await _biometricService.isBiometricUnlockEnabled();
+    if (_status != VaultLockStatus.unlocked) {
+      _status = VaultLockStatus.lockedWithPass;
+    }
+    _isInitialLocalStateLoaded = true;
+    notifyListeners();
 
-    final hasLocalVault = _currentSalt != null && _currentSalt!.isNotEmpty;
+    if (!_hasSupabaseConfig(prefs)) {
+      return;
+    }
 
+    _cloudInitFuture = _initializeCloudInBackground();
+    unawaited(_cloudInitFuture!);
+  }
+
+  bool _hasSupabaseConfig(SharedPreferences prefs) {
     final hasCustomConfig =
         (prefs.getString(AppConstants.keySupabaseUrl) ?? '').isNotEmpty &&
         (prefs.getString(AppConstants.keySupabaseAnonKey) ?? '').isNotEmpty;
     final hasDefaultConfig =
         AppConstants.defaultSupabaseUrl.isNotEmpty &&
         AppConstants.defaultSupabaseAnonKey.isNotEmpty;
+    return hasCustomConfig || hasDefaultConfig;
+  }
 
-    if (!hasCustomConfig && !hasDefaultConfig) {
-      _status = VaultLockStatus.lockedWithPass;
-      notifyListeners();
+  Future<void> _ensureCloudInitializedIfConfigured(
+    SharedPreferences prefs,
+  ) async {
+    if (SupabaseService.isInitialized) return;
+    final pending = _cloudInitFuture;
+    if (pending != null) {
+      await pending;
       return;
     }
-
-    final initialized = await SupabaseService.initialize();
-    if (initialized) {
-      await refreshMfaStatus();
-      _status = VaultLockStatus.lockedWithPass;
-      notifyListeners();
-      return;
+    if (_hasSupabaseConfig(prefs)) {
+      final fut = _initializeCloudInBackground();
+      _cloudInitFuture = fut;
+      await fut;
     }
+  }
 
-    if (hasLocalVault) {
-      _status = VaultLockStatus.lockedWithPass;
-      notifyListeners();
-      return;
+  Future<bool> _initializeCloudInBackground() async {
+    try {
+      final initialized = await SupabaseService.initialize();
+      if (_isDisposed) return false;
+      if (initialized) {
+        await refreshMfaStatus();
+        if (_isDisposed) return false;
+        notifyListeners();
+      }
+      return initialized;
+    } catch (e) {
+      debugPrint('Background Supabase initialization notice: $e');
+      return false;
     }
-
-    _status = VaultLockStatus.lockedWithPass;
-    notifyListeners();
   }
 
   Future<void> refreshMfaStatus() async {
@@ -494,6 +723,7 @@ class AuthProvider with ChangeNotifier {
     await prefs.setString(AppConstants.keyCachedEmail, email);
     _currentUserEmail = email;
     await refreshMfaStatus();
+    unawaited(registerCurrentDeviceSession(force: true));
     notifyListeners();
     return true;
   }
@@ -544,6 +774,8 @@ class AuthProvider with ChangeNotifier {
       );
       final authPassword = _cryptoService.deriveAuthPassword(derivedKey);
 
+      final prefs = await SharedPreferences.getInstance();
+      await _ensureCloudInitializedIfConfigured(prefs);
       if (SupabaseService.isInitialized) {
         await _supabaseService.signUp(
           email: cleanEmail,
@@ -552,12 +784,13 @@ class AuthProvider with ChangeNotifier {
         );
       }
 
-      final prefs = await SharedPreferences.getInstance();
       await prefs.setString(AppConstants.keyMasterSalt, salt);
       await prefs.setString(AppConstants.keyCachedEmail, cleanEmail);
       await _securityLogService.resetFailedAttempts();
       await _loadSecurityPreferences(prefs);
 
+      _sessionEpoch++;
+      CryptoService.wipe(_masterKey);
       _currentUserEmail = cleanEmail;
       _currentSalt = salt;
       _masterKey = derivedKey;
@@ -567,6 +800,7 @@ class AuthProvider with ChangeNotifier {
         SecurityEventType.unlockSuccess,
         'Yeni hesap ve kasa oluşturuldu (${CryptoService.isArgon2idSalt(salt) ? "Argon2id" : "PBKDF2"}).',
       );
+      unawaited(registerCurrentDeviceSession(force: true));
       notifyListeners();
       return true;
     } catch (e) {
@@ -635,6 +869,8 @@ class AuthProvider with ChangeNotifier {
           candidateVerifier,
           duressVerifier,
         )) {
+          _sessionEpoch++;
+          CryptoService.wipe(_masterKey);
           _currentUserEmail = cleanEmail;
           _masterKey = candidateDuressKey;
           _isDuressMode = true;
@@ -648,6 +884,9 @@ class AuthProvider with ChangeNotifier {
           return true;
         }
       }
+
+      // Ensure background Supabase init settles before login looks up salt or signs in
+      await _ensureCloudInitializedIfConfigured(prefs);
 
       // 2. Normal login: locate salt (local cache or Supabase)
       String? salt = (cachedEmail == cleanEmail)
@@ -736,6 +975,8 @@ class AuthProvider with ChangeNotifier {
       await _securityLogService.resetFailedAttempts();
       await _loadSecurityPreferences(prefs);
 
+      _sessionEpoch++;
+      CryptoService.wipe(_masterKey);
       _currentUserEmail = cleanEmail;
       _currentSalt = salt;
       _masterKey = derivedKey;
@@ -755,6 +996,9 @@ class AuthProvider with ChangeNotifier {
           SecurityEventType.unlockSuccess,
           'Ana parola ile kasa açıldı.',
         );
+        if (onlineReachable) {
+          unawaited(registerCurrentDeviceSession(force: true));
+        }
       }
 
       notifyListeners();
@@ -800,6 +1044,7 @@ class AuthProvider with ChangeNotifier {
         SecurityEventType.unlockSuccess,
         '2FA TOTP doğrulaması ile kasa açıldı.',
       );
+      unawaited(registerCurrentDeviceSession(force: true));
       notifyListeners();
       return true;
     } catch (e) {
@@ -813,12 +1058,15 @@ class AuthProvider with ChangeNotifier {
   }
 
   void cancelMfaAndLock() {
+    _sessionEpoch++;
     final nav = _navigatorKey ?? rootNavigatorKey;
     nav.currentState?.popUntil((route) => route.isFirst);
 
     CryptoService.wipe(_masterKey);
     _masterKey = null;
     _isDuressMode = false;
+    _lastDeviceRegisterAt = null;
+    BrandIconService.instance.clearMemoryCache();
     _status = VaultLockStatus.lockedWithPass;
     notifyListeners();
   }
@@ -880,6 +1128,8 @@ class AuthProvider with ChangeNotifier {
   Future<bool> signOutOtherDevices() async {
     _errorMessage = null;
     try {
+      final currentId = await getOrCreateLocalDeviceId();
+      await _supabaseService.markOtherDevicesRevoked(currentId);
       await _supabaseService.signOutOtherDevices();
       await _securityLogService.logEvent(
         SecurityEventType.otherSessionsSignedOut,
@@ -994,8 +1244,54 @@ class AuthProvider with ChangeNotifier {
       await _securityLogService.resetFailedAttempts();
       await _loadSecurityPreferences(prefs);
 
+      _sessionEpoch++;
+      final unlockEpoch = _sessionEpoch;
+      CryptoService.wipe(_masterKey);
       _masterKey = unlockedKey;
       _isDuressMode = false;
+
+      final hasLocalVault = _currentSalt != null && _currentSalt!.isNotEmpty;
+      final mfaAlreadyRequired = SupabaseService.isInitialized &&
+          _supabaseService.requiresMfaVerification() &&
+          isTwoFactorPromptDue();
+
+      if (mfaAlreadyRequired) {
+        _status = VaultLockStatus.mfaRequired;
+        notifyListeners();
+        return true;
+      }
+
+      final needsCloudReconnect =
+          _hasSupabaseConfig(prefs) &&
+          _currentUserEmail != null &&
+          _currentUserEmail!.isNotEmpty &&
+          (!SupabaseService.isInitialized ||
+              SupabaseService.currentUser == null);
+      final mfaLocallyDue = _hasVerifiedMfa && isTwoFactorPromptDue();
+
+      if ((hasLocalVault && !mfaLocallyDue) || !needsCloudReconnect) {
+        _status = VaultLockStatus.unlocked;
+        await _securityLogService.logEvent(
+          SecurityEventType.pinUnlockSuccess,
+          'Hızlı PIN ile kasa açıldı.',
+        );
+        notifyListeners();
+
+        if (needsCloudReconnect) {
+          final authPass = _cryptoService.deriveAuthPassword(unlockedKey);
+          final email = _currentUserEmail!;
+          unawaited(
+            _reconnectSupabaseAfterBiometricUnlock(
+              email: email,
+              authPassword: authPass,
+              sessionEpoch: unlockEpoch,
+            ),
+          );
+        } else {
+          unawaited(_verifyActiveDeviceAndRegister());
+        }
+        return true;
+      }
 
       if (SupabaseService.isInitialized &&
           SupabaseService.currentUser == null &&
@@ -1022,6 +1318,7 @@ class AuthProvider with ChangeNotifier {
           SecurityEventType.pinUnlockSuccess,
           'Hızlı PIN ile kasa açıldı.',
         );
+        unawaited(_verifyActiveDeviceAndRegister());
       }
 
       notifyListeners();
@@ -1191,6 +1488,7 @@ class AuthProvider with ChangeNotifier {
       if (payload.masterKeyBase64 != null &&
           payload.masterKeyBase64!.isNotEmpty) {
         final receivedKey = base64Decode(payload.masterKeyBase64!);
+        _sessionEpoch++;
         CryptoService.wipe(_masterKey);
         _masterKey = receivedKey;
         _isDuressMode = false;
@@ -1219,6 +1517,7 @@ class AuthProvider with ChangeNotifier {
             SecurityEventType.unlockSuccess,
             'Cihaz eşleştirme ile oturum ve kasa açıldı.',
           );
+          unawaited(registerCurrentDeviceSession(force: true));
         }
       } else {
         _status = VaultLockStatus.lockedWithPass;
@@ -1344,20 +1643,24 @@ class AuthProvider with ChangeNotifier {
   // --- Biometrics ---
 
   Future<bool> unlockWithBiometrics({bool isSilentAutoTrigger = false}) async {
+    if (_isBiometricUnlockInFlight) {
+      return false;
+    }
+    _isBiometricUnlockInFlight = true;
     _errorMessage = null;
-    if (await _checkLockoutBeforeAttempt()) {
-      return false;
-    }
-    if (_biometricDisabledDueToFailures) {
-      if (!isSilentAutoTrigger) {
-        _errorMessage =
-            'Üst üste hatalı denemeler nedeniyle biyometrik kilit geçici olarak devre dışı. Ana parolanızı girin.';
-        notifyListeners();
-      }
-      return false;
-    }
-
     try {
+      if (await _checkLockoutBeforeAttempt()) {
+        return false;
+      }
+      if (_biometricDisabledDueToFailures) {
+        if (!isSilentAutoTrigger) {
+          _errorMessage =
+              'Üst üste hatalı denemeler nedeniyle biyometrik kilit geçici olarak devre dışı. Ana parolanızı girin.';
+          notifyListeners();
+        }
+        return false;
+      }
+
       final retrievedKey = await runWithoutAutoLock(
         () => _biometricService.retrieveBiometricMasterKey(),
       );
@@ -1366,8 +1669,55 @@ class AuthProvider with ChangeNotifier {
         final prefs = await SharedPreferences.getInstance();
         await _loadSecurityPreferences(prefs);
 
+        _sessionEpoch++;
+        final unlockEpoch = _sessionEpoch;
+        CryptoService.wipe(_masterKey);
         _masterKey = retrievedKey;
         _isDuressMode = false;
+
+        final hasLocalVault = _currentSalt != null && _currentSalt!.isNotEmpty;
+        final mfaAlreadyRequired = SupabaseService.isInitialized &&
+            _supabaseService.requiresMfaVerification() &&
+            isTwoFactorPromptDue();
+
+        if (mfaAlreadyRequired) {
+          _status = VaultLockStatus.mfaRequired;
+          notifyListeners();
+          return true;
+        }
+
+        final needsCloudReconnect =
+            _hasSupabaseConfig(prefs) &&
+            _currentUserEmail != null &&
+            _currentUserEmail!.isNotEmpty &&
+            (!SupabaseService.isInitialized ||
+                SupabaseService.currentUser == null);
+
+        final mfaLocallyDue = _hasVerifiedMfa && isTwoFactorPromptDue();
+
+        if ((hasLocalVault && !mfaLocallyDue) || !needsCloudReconnect) {
+          _status = VaultLockStatus.unlocked;
+          await _securityLogService.logEvent(
+            SecurityEventType.biometricSuccess,
+            'Biyometrik doğrulama ile kasa açıldı.',
+          );
+          notifyListeners();
+
+          if (needsCloudReconnect) {
+            final authPass = _cryptoService.deriveAuthPassword(retrievedKey);
+            final email = _currentUserEmail!;
+            unawaited(
+              _reconnectSupabaseAfterBiometricUnlock(
+                email: email,
+                authPassword: authPass,
+                sessionEpoch: unlockEpoch,
+              ),
+            );
+          } else {
+            unawaited(_verifyActiveDeviceAndRegister());
+          }
+          return true;
+        }
 
         if (SupabaseService.isInitialized &&
             SupabaseService.currentUser == null &&
@@ -1394,12 +1744,24 @@ class AuthProvider with ChangeNotifier {
             SecurityEventType.biometricSuccess,
             'Biyometrik doğrulama ile kasa açıldı.',
           );
+          unawaited(_verifyActiveDeviceAndRegister());
         }
         notifyListeners();
         return true;
       }
-      if (!isSilentAutoTrigger) {
-        _errorMessage = 'Biyometrik doğrulama başarısız veya iptal edildi.';
+
+      final bioStatus = _biometricService.lastRetrieveStatus;
+      if (bioStatus == BiometricRetrieveStatus.keyMissingOrUnreadable) {
+        _errorMessage =
+            'Biyometrik doğrulama onaylandı ancak kayıtlı anahtara erişilemedi (güncelleme sonrası anahtarlık sıfırlanmış olabilir). Ana parolanızla giriş yapıp Ayarlar\'dan biyometrik kilidi yeniden etkinleştirin.';
+        notifyListeners();
+      } else if (!isSilentAutoTrigger) {
+        if (bioStatus == BiometricRetrieveStatus.disabled) {
+          _errorMessage =
+              'Biyometrik kilit etkin değil. Ana parolanızla giriş yapıp Ayarlar\'dan etkinleştirin.';
+        } else {
+          _errorMessage = 'Biyometrik doğrulama başarısız veya iptal edildi.';
+        }
         notifyListeners();
       }
       return false;
@@ -1409,6 +1771,52 @@ class AuthProvider with ChangeNotifier {
         notifyListeners();
       }
       return false;
+    } finally {
+      _isBiometricUnlockInFlight = false;
+    }
+  }
+
+  Future<void> _reconnectSupabaseAfterBiometricUnlock({
+    required String email,
+    required String authPassword,
+    required int sessionEpoch,
+  }) async {
+    bool isStale() =>
+        _isDisposed ||
+        !isUnlocked ||
+        _isDuressMode ||
+        _sessionEpoch != sessionEpoch;
+
+    try {
+      if (!SupabaseService.isInitialized) {
+        final ok = await SupabaseService.initialize();
+        if (!ok || isStale()) return;
+      }
+      if (isStale()) return;
+
+      if (SupabaseService.currentUser == null) {
+        await _supabaseService.signIn(
+          email: email,
+          authPassword: authPassword,
+        );
+      }
+      if (isStale()) return;
+
+      await refreshMfaStatus();
+      if (isStale()) return;
+
+      final wasRevoked = await checkCurrentDeviceRevocation();
+      if (wasRevoked || isStale()) return;
+      unawaited(registerCurrentDeviceSession(force: false));
+
+      if (_supabaseService.requiresMfaVerification() && isTwoFactorPromptDue()) {
+        final nav = _navigatorKey ?? rootNavigatorKey;
+        nav.currentState?.popUntil((route) => route.isFirst);
+        _status = VaultLockStatus.mfaRequired;
+      }
+      notifyListeners();
+    } catch (e) {
+      debugPrint('Biometric background Supabase reconnect warning: $e');
     }
   }
 
@@ -1444,6 +1852,7 @@ class AuthProvider with ChangeNotifier {
     if (_status != VaultLockStatus.unlocked && _status != VaultLockStatus.mfaRequired) {
       return;
     }
+    _sessionEpoch++;
     // Dismiss all active sub-routes, credential/card editors, dialogs back to root AuthScreen
     final nav = _navigatorKey ?? rootNavigatorKey;
     nav.currentState?.popUntil((route) => route.isFirst);
@@ -1451,10 +1860,13 @@ class AuthProvider with ChangeNotifier {
     CryptoService.wipe(_masterKey);
     _masterKey = null;
     _isDuressMode = false;
+    _lastDeviceRegisterAt = null;
+    BrandIconService.instance.clearMemoryCache();
     _status = VaultLockStatus.lockedWithPass;
     _securityLogService.logEvent(SecurityEventType.vaultLocked, reason);
 
     // Clear decoded image memory buffers (QR codes, avatars, attachments)
+    BrandIconService.instance.clearMemoryCache();
     try {
       PaintingBinding.instance.imageCache.clear();
       PaintingBinding.instance.imageCache.clearLiveImages();
@@ -1472,12 +1884,15 @@ class AuthProvider with ChangeNotifier {
   }
 
   Future<void> logout() async {
+    _sessionEpoch++;
     final nav = _navigatorKey ?? rootNavigatorKey;
     nav.currentState?.popUntil((route) => route.isFirst);
 
     CryptoService.wipe(_masterKey);
     _masterKey = null;
     _isDuressMode = false;
+    _lastDeviceRegisterAt = null;
+    BrandIconService.instance.clearMemoryCache();
     await _biometricService.disableBiometrics();
     await disableQuickPin();
     await disableDuressPassword();

@@ -7,11 +7,13 @@ import '../providers/vault_provider.dart';
 class FolderSelector extends StatelessWidget {
   final String? selectedFolderId;
   final ValueChanged<String?> onChanged;
+  final EdgeInsetsGeometry padding;
 
   const FolderSelector({
     super.key,
     required this.selectedFolderId,
     required this.onChanged,
+    this.padding = EdgeInsets.zero,
   });
 
   @override
@@ -21,6 +23,11 @@ class FolderSelector extends StatelessWidget {
     final validId = folders.any((f) => f.id == selectedFolderId)
         ? selectedFolderId
         : null;
+
+    // Hide completely when there are no custom folders (only Root exists).
+    if (folders.isEmpty && validId == null) {
+      return const SizedBox.shrink();
+    }
 
     String buildPath(VaultFolder folder) {
       final parts = <String>[folder.name];
@@ -39,29 +46,33 @@ class FolderSelector extends StatelessWidget {
       return parts.join(' / ');
     }
 
-    return DropdownButtonFormField<String?>(
-      initialValue: validId,
-      isExpanded: true,
-      decoration: InputDecoration(
-        labelText: l10n.tr('Klasör', 'Folder'),
-        prefixIcon: const Icon(Icons.folder_outlined),
+    return Padding(
+      padding: padding,
+      child: DropdownButtonFormField<String?>(
+        key: ValueKey('folder_selector_$validId'),
+        initialValue: validId,
+        isExpanded: true,
+        decoration: InputDecoration(
+          labelText: l10n.tr('Klasör', 'Folder'),
+          prefixIcon: const Icon(Icons.folder_outlined),
+        ),
+        items: [
+          DropdownMenuItem<String?>(
+            value: null,
+            child: Text(
+              l10n.tr('Klasör Yok', 'No Folder'),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          ...folders.map(
+            (f) => DropdownMenuItem<String?>(
+              value: f.id,
+              child: Text(buildPath(f), overflow: TextOverflow.ellipsis),
+            ),
+          ),
+        ],
+        onChanged: onChanged,
       ),
-      items: [
-        DropdownMenuItem<String?>(
-          value: null,
-          child: Text(
-            l10n.tr('Klasör Yok (Kök)', 'No Folder (Root)'),
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-        ...folders.map(
-          (f) => DropdownMenuItem<String?>(
-            value: f.id,
-            child: Text(buildPath(f), overflow: TextOverflow.ellipsis),
-          ),
-        ),
-      ],
-      onChanged: onChanged,
     );
   }
 }

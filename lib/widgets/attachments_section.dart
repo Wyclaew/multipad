@@ -258,10 +258,12 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
           runSpacing: 4,
           children: [
             Text(
-              l10n.tr(
-                'Şifreli Dosya Ekleri (${widget.attachments.length})',
-                'Encrypted Attachments (${widget.attachments.length})',
-              ),
+              widget.attachments.isEmpty
+                  ? l10n.tr('Şifreli Dosya Ekleri', 'Encrypted Attachments')
+                  : l10n.tr(
+                      'Şifreli Dosya Ekleri (${widget.attachments.length})',
+                      'Encrypted Attachments (${widget.attachments.length})',
+                    ),
               style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
             ),
             TextButton.icon(
@@ -277,15 +279,7 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
             ),
           ],
         ),
-        if (widget.attachments.isEmpty)
-          Text(
-            l10n.tr(
-              'Kurtarma belgeleri, kimlik görselleri veya dosyaları AES-256-GCM ile şifreleyip ekleyebilirsiniz.',
-              'Attach recovery docs or ID scans encrypted locally with AES-256-GCM.',
-            ),
-            style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
-          )
-        else
+        if (widget.attachments.isNotEmpty)
           ...widget.attachments.map(
             (meta) => Card(
               margin: const EdgeInsets.only(bottom: 8),

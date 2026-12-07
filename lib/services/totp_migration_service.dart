@@ -329,21 +329,12 @@ class TotpMigrationService {
       }
     }
 
-    final label = name.trim();
-    String cleanIssuer = issuer.trim();
-    String cleanAccount = label;
-
-    final colonIdx = label.indexOf(':');
-    if (colonIdx > 0) {
-      final labelIssuer = label.substring(0, colonIdx).trim();
-      final labelAccount = label.substring(colonIdx + 1).trim();
-      if (cleanIssuer.isEmpty) {
-        cleanIssuer = labelIssuer;
-        cleanAccount = labelAccount;
-      } else if (labelIssuer.toLowerCase() == cleanIssuer.toLowerCase()) {
-        cleanAccount = labelAccount;
-      }
-    }
+    final normalized = TotpService.normalizeIssuerAndAccount(
+      rawIssuer: issuer,
+      rawLabelOrAccount: name,
+    );
+    final cleanIssuer = normalized.issuer;
+    final cleanAccount = normalized.accountName;
 
     final displayName = cleanIssuer.isNotEmpty ? '$cleanIssuer ($cleanAccount)' : cleanAccount;
 
@@ -469,11 +460,15 @@ class TotpMigrationService {
       final digits = (info['digits'] as int?) ?? 6;
       final period = (info['period'] as int?) ?? 30;
 
+      final normalized = TotpService.normalizeIssuerAndAccount(
+        rawIssuer: issuer,
+        rawLabelOrAccount: name,
+      );
       accounts.add(
         MigratedTotpAccount(
           secret: secret,
-          issuer: issuer,
-          accountName: name,
+          issuer: normalized.issuer,
+          accountName: normalized.accountName,
           algorithm: algo,
           digits: digits == 8 ? 8 : 6,
           period: period > 0 ? period : 30,
@@ -511,13 +506,17 @@ class TotpMigrationService {
       if (link.toLowerCase().startsWith('otpauth://')) {
         final parsed = TotpService.parseOtpAuthUri(link);
         if (parsed != null) {
+          final normalized = TotpService.normalizeIssuerAndAccount(
+            rawIssuer: parsed.issuer.isNotEmpty ? parsed.issuer : serviceName,
+            rawLabelOrAccount: parsed.accountName.isNotEmpty
+                ? parsed.accountName
+                : (otp['account'] as String? ?? '').trim(),
+          );
           accounts.add(
             MigratedTotpAccount(
               secret: parsed.secret,
-              issuer: parsed.issuer.isNotEmpty ? parsed.issuer : serviceName,
-              accountName: parsed.accountName.isNotEmpty
-                  ? parsed.accountName
-                  : (otp['account'] as String? ?? '').trim(),
+              issuer: normalized.issuer,
+              accountName: normalized.accountName,
               algorithm: parsed.algorithm,
               digits: parsed.digits,
               period: parsed.period,
@@ -536,14 +535,18 @@ class TotpMigrationService {
       }
 
       final issuerFromOtp = (otp['issuer'] as String? ?? '').trim();
-      final issuer = serviceName.isNotEmpty ? serviceName : issuerFromOtp;
-      final account = (otp['account'] as String? ?? otp['label'] as String? ?? '').trim();
+      final rawIssuer = serviceName.isNotEmpty ? serviceName : issuerFromOtp;
+      final rawAccount = (otp['account'] as String? ?? otp['label'] as String? ?? '').trim();
+      final normalized = TotpService.normalizeIssuerAndAccount(
+        rawIssuer: rawIssuer,
+        rawLabelOrAccount: rawAccount,
+      );
 
       accounts.add(
         MigratedTotpAccount(
           secret: secret,
-          issuer: issuer,
-          accountName: account,
+          issuer: normalized.issuer,
+          accountName: normalized.accountName,
           algorithm: TotpAlgorithmX.parse(otp['algorithm'] as String?),
           digits: ((otp['digits'] as int?) ?? 6) == 8 ? 8 : 6,
           period: ((otp['period'] as int?) ?? 30) > 0
@@ -580,11 +583,15 @@ class TotpMigrationService {
 
       final parsed = TotpService.parseOtpAuthUri(totpRaw);
       if (parsed != null) {
+        final normalized = TotpService.normalizeIssuerAndAccount(
+          rawIssuer: parsed.issuer.isNotEmpty ? parsed.issuer : title,
+          rawLabelOrAccount: parsed.accountName.isNotEmpty ? parsed.accountName : username,
+        );
         accounts.add(
           MigratedTotpAccount(
             secret: parsed.secret,
-            issuer: parsed.issuer.isNotEmpty ? parsed.issuer : title,
-            accountName: parsed.accountName.isNotEmpty ? parsed.accountName : username,
+            issuer: normalized.issuer,
+            accountName: normalized.accountName,
             algorithm: parsed.algorithm,
             digits: parsed.digits,
             period: parsed.period,
@@ -592,11 +599,15 @@ class TotpMigrationService {
           ),
         );
       } else if (TotpService.isValidBase32(totpRaw)) {
+        final normalized = TotpService.normalizeIssuerAndAccount(
+          rawIssuer: title,
+          rawLabelOrAccount: username,
+        );
         accounts.add(
           MigratedTotpAccount(
             secret: TotpService.normalizeBase32(totpRaw),
-            issuer: title,
-            accountName: username,
+            issuer: normalized.issuer,
+            accountName: normalized.accountName,
             source: TotpMigrationSource.bitwardenJson,
           ),
         );

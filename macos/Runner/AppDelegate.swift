@@ -12,7 +12,9 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   private var trayEnabled: Bool = true
   private var globalHotkeyEnabled: Bool = true
   private var isExplicitQuit: Bool = false
+  private var pendingHideAfterExitFullScreen: Bool = false
   private var lastReportedMaximized: Bool?
+  private var lastReportedVisible: Bool?
 
   private var hotKeyRef: EventHotKeyRef?
   private var eventHandlerRef: EventHandlerRef?
@@ -33,9 +35,20 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     }
   }
 
+  private func notifyWindowVisibilityChanged(_ isVisible: Bool) {
+    if lastReportedVisible != isVisible {
+      lastReportedVisible = isVisible
+      methodChannel?.invokeMethod(
+        "onWindowVisibilityChanged",
+        arguments: ["isVisible": isVisible]
+      )
+    }
+  }
+
   func attachMethodChannel(viewController: FlutterViewController, window: NSWindow) {
     self.attachedWindow = window
     self.lastReportedMaximized = computeIsMaximized(window)
+    self.lastReportedVisible = true
     if #available(macOS 12.0, *) {
       window.sharingType = .none
     }
@@ -66,6 +79,10 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
           self.globalHotkeyEnabled = hotkey
           self.syncStatusItem()
           self.syncGlobalHotkey()
+          let win = self.attachedWindow ?? self.mainFlutterWindow
+          if !tray && (NSApp.activationPolicy() != .regular || !(win?.isVisible ?? true)) {
+            self.showMainWindow()
+          }
         }
         result(true)
 
@@ -280,10 +297,36 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     }
   }
 
+  private func hideMainWindowToTray(_ window: NSWindow) {
+    syncStatusItem()
+    window.orderOut(nil)
+    NSApp.setActivationPolicy(.accessory)
+    notifyWindowVisibilityChanged(false)
+  }
+
   private func showMainWindow() {
+    pendingHideAfterExitFullScreen = false
+    let wasAccessory = NSApp.activationPolicy() != .regular
+    if wasAccessory {
+      NSApp.setActivationPolicy(.regular)
+    }
     let win = attachedWindow ?? mainFlutterWindow
-    win?.makeKeyAndOrderFront(nil)
+    if let win = win {
+      if win.isMiniaturized {
+        win.deminiaturize(nil)
+      }
+      win.makeKeyAndOrderFront(nil)
+    }
     NSApp.activate(ignoringOtherApps: true)
+    if wasAccessory {
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        let activeWin = self.attachedWindow ?? self.mainFlutterWindow
+        activeWin?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+      }
+    }
+    notifyWindowVisibilityChanged(true)
   }
 
   private func triggerQuickSearchFromHotkey() {
@@ -310,7 +353,12 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     if trayEnabled && !isExplicitQuit {
-      sender.orderOut(nil)
+      if sender.styleMask.contains(.fullScreen) {
+        pendingHideAfterExitFullScreen = true
+        sender.toggleFullScreen(nil)
+        return false
+      }
+      hideMainWindowToTray(sender)
       return false
     }
     return true
@@ -331,6 +379,12 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   func windowDidExitFullScreen(_ notification: Notification) {
     if let window = notification.object as? NSWindow {
       notifyWindowMaximizedChanged(window)
+      if pendingHideAfterExitFullScreen {
+        pendingHideAfterExitFullScreen = false
+        if trayEnabled && !isExplicitQuit {
+          hideMainWindowToTray(window)
+        }
+      }
     }
   }
 

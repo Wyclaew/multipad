@@ -356,8 +356,10 @@ class UpdateService {
   }
 
   /// Installs an update in-place on macOS via a detached bash helper script:
-  /// mounts DMG quietly, strips quarantine (xattr -cr), copies with ditto to staging,
-  /// moves atomically into place (mv), detaches DMG, and relaunches with open -a.
+  /// mounts DMG quietly, strips only com.apple.quarantine, attempts unprivileged swap
+  /// with clean EPERM rollback/fallthrough to elevated osascript, $HOME/Applications fallback,
+  /// or manual package open, logs diagnostics to ~/Library/Logs/MultiPad/updater.log,
+  /// and relaunches the exact bundle with open -n.
   static Future<String> installMacOsInPlace(
     String dmgOrZipPath, {
     String shaNote = '',
@@ -380,13 +382,36 @@ class UpdateService {
 
     final scriptContent = '''
 #!/bin/bash
-set -e
+set -u
 PID="$currentPid"
 PKG=$pkgQuoted
 TARGET=$targetQuoted
 
+LOG_DIR="\$HOME/Library/Logs/MultiPad"
+LOG_FILE="\$LOG_DIR/updater.log"
+if ! mkdir -p "\$LOG_DIR" 2>/dev/null || ! ( : >> "\$LOG_FILE" ) 2>/dev/null; then
+  LOG_FILE="/dev/null"
+fi
+log() {
+  printf '[%s] %s\\n' "\$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 'now')" "\$1" >> "\$LOG_FILE" 2>/dev/null || true
+}
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+refresh_ls() {
+  if [ -x "\$LSREGISTER" ]; then
+    "\$LSREGISTER" -f "\$1" >> "\$LOG_FILE" 2>&1 || true
+  fi
+}
+
+log "=== MultiPad updater started (PID=\$PID, PKG=\$PKG, TARGET=\$TARGET) ==="
+
 if [ -n "\$PID" ] && [ "\$PID" -gt 0 ] 2>/dev/null; then
+  WAIT_TICKS=0
   while kill -0 "\$PID" 2>/dev/null; do
+    WAIT_TICKS=\$((WAIT_TICKS + 1))
+    if [ "\$WAIT_TICKS" -ge 75 ]; then
+      log "Timed out waiting for PID \$PID to exit; continuing."
+      break
+    fi
     sleep 0.2
   done
 fi
@@ -398,44 +423,101 @@ STAGE_DIR=""
 cleanup() {
   if [ -n "\$MOUNT_DIR" ] && [ -d "\$MOUNT_DIR" ]; then
     hdiutil detach "\$MOUNT_DIR" -force 2>/dev/null || true
-    rm -rf "\$MOUNT_DIR"
+    rm -rf "\$MOUNT_DIR" 2>/dev/null || true
   fi
   if [ -n "\$STAGE_TMP" ] && [ -d "\$STAGE_TMP" ]; then
-    rm -rf "\$STAGE_TMP"
+    rm -rf "\$STAGE_TMP" 2>/dev/null || true
   fi
   if [ -n "\$STAGE_DIR" ] && [ -d "\$STAGE_DIR" ]; then
-    rm -rf "\$STAGE_DIR"
+    rm -rf "\$STAGE_DIR" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
 
 SRC_APP=""
 if [[ "\$PKG" == *.dmg ]]; then
-  hdiutil attach "\$PKG" -mountpoint "\$MOUNT_DIR" -nobrowse -readonly -quiet
+  if ! hdiutil attach "\$PKG" -mountpoint "\$MOUNT_DIR" -nobrowse -readonly -quiet >> "\$LOG_FILE" 2>&1; then
+    log "hdiutil attach failed for \$PKG; opening package manually."
+    open "\$PKG"
+    exit 1
+  fi
   SRC_APP="\$MOUNT_DIR/MultiPad.app"
   if [ ! -d "\$SRC_APP" ]; then
     SRC_APP=\$(find "\$MOUNT_DIR" -maxdepth 2 -name "*.app" | head -n 1)
   fi
 elif [[ "\$PKG" == *.zip ]]; then
-  unzip -q -o "\$PKG" -d "\$MOUNT_DIR"
+  if ! unzip -q -o "\$PKG" -d "\$MOUNT_DIR" >> "\$LOG_FILE" 2>&1; then
+    log "unzip failed for \$PKG; opening package manually."
+    open "\$PKG"
+    exit 1
+  fi
   SRC_APP=\$(find "\$MOUNT_DIR" -maxdepth 2 -name "*.app" | head -n 1)
 fi
 
 if [ -z "\$SRC_APP" ] || [ ! -d "\$SRC_APP" ]; then
+  log "No .app bundle found inside \$PKG; opening package manually."
   open "\$PKG"
   exit 1
 fi
 
+xattr -dr com.apple.quarantine "\$SRC_APP" 2>/dev/null || true
 xattr -cr "\$SRC_APP" 2>/dev/null || true
 
 TARGET_DIR=\$(dirname "\$TARGET")
-if [ ! -w "\$TARGET_DIR" ] || { [ -e "\$TARGET" ] && [ ! -w "\$TARGET" ]; }; then
-  STAGE_TMP=\$(mktemp -d "\${TMPDIR:-/tmp}/multipad_stage.XXXXXX")
-  STAGE_APP="\$STAGE_TMP/\$(basename "\$TARGET")"
-  ditto "\$SRC_APP" "\$STAGE_APP"
+
+try_unprivileged_install() {
+  if [ ! -w "\$TARGET_DIR" ] || { [ -e "\$TARGET" ] && [ ! -w "\$TARGET" ]; }; then
+    log "Target \$TARGET is not directly writable; falling back to elevated update."
+    return 1
+  fi
+
+  STAGE_DIR="\$TARGET_DIR/.MultiPad_updating_\$\$.app"
+  BACKUP_DIR="\$TARGET_DIR/.MultiPad_old_\$\$.app"
+  rm -rf "\$STAGE_DIR" "\$BACKUP_DIR" 2>/dev/null || true
+
+  if ! ditto "\$SRC_APP" "\$STAGE_DIR"; then
+    log "Unprivileged ditto to \$STAGE_DIR failed (possibly macOS App Management TCC EPERM)."
+    rm -rf "\$STAGE_DIR" 2>/dev/null || true
+    return 1
+  fi
+  xattr -dr com.apple.quarantine "\$STAGE_DIR" 2>/dev/null || true
+
+  if [ -d "\$TARGET" ]; then
+    if ! mv "\$TARGET" "\$BACKUP_DIR"; then
+      log "Unprivileged backup mv \$TARGET -> \$BACKUP_DIR failed (possibly macOS App Management TCC EPERM)."
+      rm -rf "\$STAGE_DIR" 2>/dev/null || true
+      return 1
+    fi
+  fi
+
+  if mv "\$STAGE_DIR" "\$TARGET"; then
+    rm -rf "\$BACKUP_DIR" 2>/dev/null || true
+    xattr -dr com.apple.quarantine "\$TARGET" 2>/dev/null || true
+    log "Unprivileged in-place update succeeded at \$TARGET."
+    return 0
+  fi
+
+  log "Unprivileged swap mv \$STAGE_DIR -> \$TARGET failed; rolling back."
+  rm -rf "\$STAGE_DIR" 2>/dev/null || true
+  if [ -d "\$BACKUP_DIR" ]; then
+    mv "\$BACKUP_DIR" "\$TARGET" 2>/dev/null || true
+  fi
+  return 1
+}
+
+if try_unprivileged_install >> "\$LOG_FILE" 2>&1; then
+  cleanup
+  refresh_ls "\$TARGET"
+  open -n "\$TARGET" || open -a "\$TARGET"
+  exit 0
+fi
+
+log "Staging app in temp directory for elevated update..."
+STAGE_TMP=\$(mktemp -d "\${TMPDIR:-/tmp}/multipad_stage.XXXXXX")
+STAGE_APP="\$STAGE_TMP/\$(basename "\$TARGET")"
+if ditto "\$SRC_APP" "\$STAGE_APP" >> "\$LOG_FILE" 2>&1; then
   xattr -dr com.apple.quarantine "\$STAGE_APP" 2>/dev/null || true
-  xattr -cr "\$STAGE_APP" 2>/dev/null || true
-  if osascript - "\$STAGE_APP" "\$TARGET" <<'APPLESCRIPT'
+  if osascript - "\$STAGE_APP" "\$TARGET" <<'APPLESCRIPT' >> "\$LOG_FILE" 2>&1
 on run argv
   set srcApp to item 1 of argv
   set dstApp to item 2 of argv
@@ -443,49 +525,38 @@ on run argv
 end run
 APPLESCRIPT
   then
+    log "Elevated in-place update succeeded at \$TARGET."
     cleanup
-    open -a "\$TARGET"
+    refresh_ls "\$TARGET"
+    open -n "\$TARGET" || open -a "\$TARGET"
     exit 0
+  else
+    log "Elevated osascript update failed or was cancelled; trying \$HOME/Applications fallback."
   fi
+
   USER_APPS="\$HOME/Applications"
-  mkdir -p "\$USER_APPS"
+  mkdir -p "\$USER_APPS" 2>/dev/null || true
   FALLBACK_TARGET="\$USER_APPS/\$(basename "\$TARGET")"
-  rm -rf "\$FALLBACK_TARGET"
-  if ditto "\$STAGE_APP" "\$FALLBACK_TARGET"; then
-    xattr -dr com.apple.quarantine "\$FALLBACK_TARGET" 2>/dev/null || true
-    cleanup
-    open -a "\$FALLBACK_TARGET"
-    exit 0
+  if [ "\$FALLBACK_TARGET" != "\$TARGET" ]; then
+    rm -rf "\$FALLBACK_TARGET" 2>/dev/null || true
+    if ditto "\$STAGE_APP" "\$FALLBACK_TARGET" >> "\$LOG_FILE" 2>&1; then
+      xattr -dr com.apple.quarantine "\$FALLBACK_TARGET" 2>/dev/null || true
+      log "Fallback install succeeded at \$FALLBACK_TARGET."
+      cleanup
+      refresh_ls "\$FALLBACK_TARGET"
+      open -n "\$FALLBACK_TARGET" || open -a "\$FALLBACK_TARGET"
+      exit 0
+    fi
+  else
+    log "Skipping \$HOME/Applications fallback because TARGET is already \$FALLBACK_TARGET."
   fi
-  open "\$PKG"
-  exit 1
-fi
-
-STAGE_DIR="\$TARGET_DIR/.MultiPad_updating.app"
-rm -rf "\$STAGE_DIR"
-ditto "\$SRC_APP" "\$STAGE_DIR"
-xattr -dr com.apple.quarantine "\$STAGE_DIR" 2>/dev/null || true
-xattr -cr "\$STAGE_DIR" 2>/dev/null || true
-
-BACKUP_DIR="\$TARGET_DIR/.MultiPad_old.app"
-rm -rf "\$BACKUP_DIR"
-if [ -d "\$TARGET" ]; then
-  mv "\$TARGET" "\$BACKUP_DIR"
-fi
-
-if mv "\$STAGE_DIR" "\$TARGET"; then
-  rm -rf "\$BACKUP_DIR"
-  xattr -dr com.apple.quarantine "\$TARGET" 2>/dev/null || true
 else
-  if [ -d "\$BACKUP_DIR" ]; then
-    mv "\$BACKUP_DIR" "\$TARGET"
-  fi
-  open "\$PKG"
-  exit 1
+  log "Staging ditto to \$STAGE_APP failed."
 fi
 
-cleanup
-open -a "\$TARGET"
+log "All automated install strategies failed; opening package \$PKG for manual install."
+open "\$PKG"
+exit 1
 ''';
 
     await scriptFile.writeAsString(scriptContent);

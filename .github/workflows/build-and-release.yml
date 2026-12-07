@@ -142,8 +142,15 @@ jobs:
       - name: Build macOS Release App
         run: flutter build macos --release
 
-      - name: Verify Bundled Browser Extension & Sign App & Create DMG
+      - name: Verify Bundled Browser Extension, Sign, Notarize & Create DMG
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
+          set -euo pipefail
           APP_PATH="build/macos/Build/Products/Release/MultiPad.app"
           if [ ! -d "$APP_PATH" ]; then
             APP_PATH="build/macos/Build/Products/Release/multipad.app"
@@ -161,19 +168,145 @@ jobs:
           test -f "$EXT_DST/multipad-extension.zip"
           echo "Verified bundled extension inside $EXT_DST"
 
-          xattr -cr "$APP_PATH" || true
-          codesign --force --deep --sign - "$APP_PATH" || true
+          ENTITLEMENTS="macos/Runner/Release.entitlements"
+          test -f "$ENTITLEMENTS"
 
+          xattr -dr com.apple.quarantine "$APP_PATH" 2>/dev/null || true
+          find "$APP_PATH" -name '.DS_Store' -delete 2>/dev/null || true
+
+          KEYCHAIN_PATH=""
+          CERT_PATH=""
+          APP_NOTARIZE_ZIP=""
+          cleanup_keychain() {
+            if [ -n "$KEYCHAIN_PATH" ]; then
+              security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+            fi
+            if [ -n "$CERT_PATH" ] && [ -f "$CERT_PATH" ]; then
+              rm -f "$CERT_PATH" 2>/dev/null || true
+            fi
+            if [ -n "$APP_NOTARIZE_ZIP" ] && [ -f "$APP_NOTARIZE_ZIP" ]; then
+              rm -f "$APP_NOTARIZE_ZIP" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_keychain EXIT
+
+          notarize_and_check() {
+            local artifact="$1"
+            echo "Submitting $artifact to Apple Notary Service..."
+            local submit_json
+            submit_json=$(xcrun notarytool submit "$artifact" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --output-format json \
+              --wait)
+            echo "$submit_json"
+            local status
+            status=$(printf '%s' "$submit_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')
+            local sub_id
+            sub_id=$(printf '%s' "$submit_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
+            if [ "$status" != "Accepted" ]; then
+              echo "ERROR: Notarization failed for $artifact (status=$status, id=$sub_id)" >&2
+              if [ -n "$sub_id" ]; then
+                xcrun notarytool log "$sub_id" \
+                  --apple-id "$APPLE_ID" \
+                  --team-id "$APPLE_TEAM_ID" \
+                  --password "$APPLE_APP_SPECIFIC_PASSWORD" >&2 || true
+              fi
+              exit 1
+            fi
+          }
+
+          sign_inside_out() {
+            local identity="$1"
+            shift
+            local extra_flags=("$@")
+
+            # 1. Sign nested dynamic libraries first
+            while IFS= read -r -d '' bin; do
+              codesign --force --sign "$identity" ${extra_flags[@]+"${extra_flags[@]}"} "$bin"
+            done < <(find "$APP_PATH/Contents" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+
+            # 2. Sign nested frameworks, bundles, plugins & helpers deepest-first
+            while IFS= read -r nested; do
+              [ -n "$nested" ] || continue
+              codesign --force --sign "$identity" ${extra_flags[@]+"${extra_flags[@]}"} "$nested"
+            done < <(
+              find "$APP_PATH/Contents" -mindepth 2 \( -name "*.framework" -o -name "*.bundle" -o -name "*.xpc" -o -name "*.appex" -o -name "*.app" \) \
+                | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
+            )
+
+            # 3. Sign main app bundle with Release entitlements (never --deep)
+            codesign --force --sign "$identity" --entitlements "$ENTITLEMENTS" ${extra_flags[@]+"${extra_flags[@]}"} "$APP_PATH"
+          }
+
+          IS_DEVELOPER_SIGNED=0
+          HAS_NOTARY_SECRETS=0
+          if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+            HAS_NOTARY_SECRETS=1
+          fi
+          SIGN_IDENTITY="-"
+
+          if [ -n "${MACOS_CERT_P12_BASE64:-}" ] && [ -n "${MACOS_CERT_PASSWORD:-}" ]; then
+            echo "Developer ID certificate secrets detected — configuring temporary keychain..."
+            KEYCHAIN_PATH="$RUNNER_TEMP/multipad-signing.keychain-db"
+            CERT_PATH="$RUNNER_TEMP/multipad-dev-id.p12"
+            KEYCHAIN_PASS="$(uuidgen)"
+
+            printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            EXISTING_KEYCHAINS=()
+            while IFS= read -r kc; do
+              kc=$(echo "$kc" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+              [ -n "$kc" ] && EXISTING_KEYCHAINS+=("$kc")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$KEYCHAIN_PATH" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
+
+            SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ && !found { print $2; found=1 }')
+            if [ -z "$SIGN_IDENTITY" ]; then
+              echo "ERROR: No Developer ID Application identity found in imported .p12 certificate." >&2
+              exit 1
+            fi
+            echo "Signing inside-out with Developer ID identity: $SIGN_IDENTITY"
+            sign_inside_out "$SIGN_IDENTITY" --options runtime --timestamp
+            IS_DEVELOPER_SIGNED=1
+          else
+            echo "Developer ID secrets not configured — performing inside-out ad-hoc signing with Release entitlements."
+            sign_inside_out "-"
+          fi
+
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -d --entitlements :- "$APP_PATH" 2>&1 | grep -q "com.apple.security.files.user-selected.read-write"
+          echo "Verified app signature and embedded Release.entitlements."
+
+          if [ "$IS_DEVELOPER_SIGNED" -eq 1 ] && [ "$HAS_NOTARY_SECRETS" -eq 1 ]; then
+            APP_NOTARIZE_ZIP="$RUNNER_TEMP/MultiPad-app-notarize.zip"
+            rm -f "$APP_NOTARIZE_ZIP"
+            ditto -c -k --keepParent "$APP_PATH" "$APP_NOTARIZE_ZIP"
+            notarize_and_check "$APP_NOTARIZE_ZIP"
+            xcrun stapler staple "$APP_PATH"
+            xcrun stapler validate "$APP_PATH"
+            rm -f "$APP_NOTARIZE_ZIP"
+            echo "MultiPad.app successfully notarized and stapled."
+          fi
+
+          rm -rf dmg_staging
           mkdir -p dmg_staging
-          cp -R "$APP_PATH" "dmg_staging/MultiPad.app"
+          ditto "$APP_PATH" "dmg_staging/MultiPad.app"
           ln -s /Applications "dmg_staging/Applications"
 
-          cat <<'GUIDE' > "dmg_staging/MACOS_ACMA_KILAVUZU.txt"
+          if [ "$IS_DEVELOPER_SIGNED" -eq 0 ] || [ "$HAS_NOTARY_SECRETS" -eq 0 ]; then
+            cat <<'GUIDE' > "dmg_staging/MACOS_ACMA_KILAVUZU.txt"
           MultiPad macOS Kurulum & Açma Kılavuzu
           ======================================
 
           1. "MultiPad.app" dosyasını yanındaki "Applications" (Uygulamalar) klasörüne sürükleyin.
-          2. Uygulamalar'dan MultiPad'i ilk kez açtığınızda macOS, uygulama ücretli Apple Developer ID sertifikasıyla
+          2. Uygulamalar'dan MultiPad'i ilk kez açtığınızda macOS, uygulama Apple Developer ID sertifikasıyla
              noter onaylı (notarized) olmadığı için "MultiPad açılmadı / Apple kötü amaçlı yazılım denetimi yapamadı"
              uyarısı gösterebilir. Bu normaldir. Açmak için Apple'ın resmi adımlarından birini izleyin:
              YÖNTEM A (Sağ Tık):
@@ -183,8 +316,22 @@ jobs:
              - "Bitti"ye basın, ardından Apple menüsü -> Sistem Ayarları -> Gizlilik ve Güvenlik ekranını açın.
              - En alta kaydırın; "MultiPad açılması engellendi" yazısının yanındaki "Yine de Aç" (Open Anyway) butonuna tıklayın.
           GUIDE
+          fi
 
           hdiutil create -volname "MultiPad" -srcfolder dmg_staging -ov -format UDZO MultiPad-macOS.dmg
+
+          if [ "$IS_DEVELOPER_SIGNED" -eq 1 ]; then
+            codesign --force --sign "$SIGN_IDENTITY" --timestamp MultiPad-macOS.dmg
+            if [ "$HAS_NOTARY_SECRETS" -eq 1 ]; then
+              notarize_and_check MultiPad-macOS.dmg
+              xcrun stapler staple MultiPad-macOS.dmg
+              xcrun stapler validate MultiPad-macOS.dmg
+              spctl -a -t open --context context:primary-signature -v MultiPad-macOS.dmg || true
+              echo "MultiPad-macOS.dmg successfully notarized and stapled."
+            else
+              echo "WARNING: Signed with Developer ID but APPLE_ID / APPLE_TEAM_ID / APPLE_APP_SPECIFIC_PASSWORD not set; skipping notarization."
+            fi
+          fi
 
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
@@ -340,6 +487,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG_NAME="${{ steps.get_version.outputs.VERSION }}"
+          cat <<EOF > release-notes.md
+          ## MultiPad $TAG_NAME
+
+          ### Öne Çıkan Yenilikler
+          - **Anında Açılış & Biyometrik Kilit Düzeltmeleri:** Daha önce giriş yapılan cihazlarda bekletmeden doğrudan Touch ID / biyometrik kilit açma, macOS Touch ID kasa açılış onarımı ve dosya eki seçim hatasının giderilmesi.
+          - **macOS İzin, Dock & İmzalama İyileştirmeleri:** Tekrarlayan klasör erişim istemlerini önleyen Application Support geçişi, kapatıldığında Dock'tan gizlenip menü çubuğunda arka planda çalışma, Developer ID inside-out imzalama/noter onayı desteği ve tek tıkla yerinde güncelleme.
+          - **Sadeleştirilmiş Modern Arayüz (Masaüstü & Mobil):** Daraltılabilir ve yeniden boyutlandırılabilir kasa kenar çubuğu, site/marka ikonları, sadeleştirilmiş öğe düzenleyicileri (2FA, Passkey ve şifre yenileme hatırlatıcısı üst çubukta), yeni Yardım & SSS ekranı, geliştirilmiş Parola Üretici (ayar hafızalı) ve Güvenlik Denetimi.
+          - **Güvenli Gizli Anahtar & 2FA İyileştirmeleri:** Varsayılan maskeli ve satır sonlarını koruyan çok satırlı gizli anahtar düzenleyici (kalıcı göster/gizle tercihi + tek seferlik otomatik tür algılama) ve daha doğru 2FA platform adları.
+          - **Pil Optimizasyonu & Bağlı Cihaz Yönetimi:** macOS ve Android için düşük güç arka plan optimizasyonu, Güç Tasarrufu Modu, açılışta tek seferlik güncelleme denetimi + Markdown yama notları ve spesifik cihaz oturumu sonlandırma.
+
+          ### İndirme Dosyaları
+          - **Android:** \`MultiPad-Android.apk\` (SHA-256 doğrulamalı yerinde güncelleme, Autofill & Hızlı Ayarlar Kutucuğu)
+          - **macOS:** \`MultiPad-macOS.dmg\` (Touch ID, Menü Çubuğu, \`⌘⇧Space\` Hızlı Arama & yerinde güncelleme)
+          - **Windows Kurulum (Önerilen):** \`MultiPad-Windows-Setup.exe\` (Sessiz yerinde güncelleme & otomatik yeniden başlatma)
+          - **Windows Taşınabilir:** \`MultiPad-Windows.zip\` (Sistem Tepsisi & \`Ctrl+Shift+Space\` Hızlı Arama)
+          - **Firefox Eklentisi:** \`MultiPad-Firefox-Extension.xpi\` (Tek tıkla mağazasız kurulum)
+          - **Tarayıcı Eklentisi (ZIP):** \`MultiPad-Browser-Extension.zip\` (Chrome / Edge / Brave / Firefox Manifest V3)
+          - **Bütünlük Kontrolü:** \`SHA256SUMS.txt\`
+
+          > **macOS İlk Açılış Notu:** Uygulama Developer ID ile noter onaylı değilse ilk açılışta **Sağ tık → Aç** veya *Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç* adımlarını kullanın.
+          EOF
           gh release create "$TAG_NAME" \
             --target "${{ github.sha }}" \
             release-assets/MultiPad-Android.apk \
@@ -350,22 +518,4 @@ jobs:
             release-assets/MultiPad-Browser-Extension.zip \
             release-assets/SHA256SUMS.txt \
             --title "MultiPad $TAG_NAME" \
-            --notes "### 🚀 MultiPad En Güncel Sürüm ($TAG_NAME)
-
-          **İndirme Dosyaları:**
-          - 📱 **Android:** \`MultiPad-Android.apk\` (Uygulama içi SHA-256 doğrulamalı yerinde güncelleme + Android Autofill + Hızlı Ayarlar Kutucuğu + 2FA)
-          - 🍎 **macOS:** \`MultiPad-macOS.dmg\` (Çerçevesiz modern pencere, Touch ID, Menü Çubuğu + \`⌘⇧Space\` Hızlı Arama, yerinde otomatik güncelleme)
-          - 🪟 **Windows Kurulum (Önerilen):** \`MultiPad-Windows-Setup.exe\` (Otomatik kurulum, Başlat Menüsü & Masaüstü kısayolları, sessiz yerinde güncelleme & otomatik yeniden başlatma)
-          - 💼 **Windows Taşınabilir:** \`MultiPad-Windows.zip\` (Çerçevesiz pencere, Sistem Tepsisi, \`Ctrl+Shift+Space\` Hızlı Arama, \`multipad.exe\`)
-          - 🦊 **Firefox Eklentisi:** \`MultiPad-Firefox-Extension.xpi\` (Masaüstü uygulaması içinden tek tıkla mağazasız kurulum & otomatik eşleşme)
-          - 🌐 **Tarayıcı Eklentisi (ZIP):** \`MultiPad-Browser-Extension.zip\` (Chrome / Edge / Brave / Firefox Manifest V3)
-          - 🔐 **Bütünlük Kontrolü:** \`SHA256SUMS.txt\`
-
-          **Öne Çıkan Yenilikler ($TAG_NAME):**
-          - **Mağazasız 1-Adımda Firefox Eklentisi & Kalıcı Köprü:** Uygulama içinden tek tıkla Firefox algılama, \`policies.json\` / \`.xpi\` kurulumu ve otomatik eşleştirme (\`127.0.0.1:48292\`).
-          - **Android Hızlı Doldurma (Quick Settings Tile) & 2FA:** Görev çubuğundan tek dokunuşla ekran bağlamını algılama, kasa kilitliyse biyometrik/PIN/şifre ile açıp kullanıcı adı, şifre ve varsa 2FA/TOTP doğrulama kodunu otomatik doldurma.
-          - **Çerçevesiz Masaüstü Tasarımı & Yerinde Güncelleme:** Windows ve macOS'ta özel çerçevesiz (frameless) pencere, DPI duyarlı boyutlandırma, Windows Inno Setup kurulum sihirbazı ve Windows/macOS/Android'de silmeden üzerine otomatik güncelleme.
-          - **Sıfır-Bilgi (Zero-Knowledge) Şifreli Dosya Ekleri:** AES-256-GCM şifreli dosya eklerinin bulut senkronizasyonu, cihaz eşleştirme ve Backup v4 yedekleme/geri yükleme desteği.
-          - **Yeni Marka Logosu & Animasyonlu Açılış Ekranı:** Tüm platformlarda birleşik ikon seti ve Türkçe/İngilizce animasyonlu açılış ekranı.
-
-          > **macOS İlk Açılış Notu:** Apple Developer ID noter onayı olmadığından ilk açılışta macOS uyarı verirse **Sağ tık -> Aç** veya *Sistem Ayarları -> Gizlilik ve Güvenlik -> Yine de Aç* adımlarını izleyin."
+            --notes-file release-notes.md

@@ -4,8 +4,35 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:local_auth/local_auth.dart';
 import '../constants.dart';
 
+enum BiometricRetrieveStatus {
+  success,
+  disabled,
+  authFailedOrCancelled,
+  keyMissingOrUnreadable,
+}
+
+class BiometricRetrieveResult {
+  final BiometricRetrieveStatus status;
+  final List<int>? masterKey;
+  final Object? error;
+
+  const BiometricRetrieveResult({
+    required this.status,
+    this.masterKey,
+    this.error,
+  });
+
+  bool get isSuccess =>
+      status == BiometricRetrieveStatus.success && masterKey != null;
+}
+
 class BiometricService {
   final LocalAuthentication _localAuth = LocalAuthentication();
+  BiometricRetrieveStatus? _lastRetrieveStatus;
+
+  /// Outcome of the most recent [retrieveBiometricMasterKey] call on this instance.
+  BiometricRetrieveStatus? get lastRetrieveStatus => _lastRetrieveStatus;
+
   final FlutterSecureStorage _secureStorage = const FlutterSecureStorage(
     mOptions: MacOsOptions(
       accessibility: KeychainAccessibility.unlocked_this_device,
@@ -84,25 +111,71 @@ class BiometricService {
     }
   }
 
-  /// Retrieve stored Master Key after successful biometric prompt
+  /// Retrieve stored Master Key after successful biometric prompt.
+  /// Updates [lastRetrieveStatus] to distinguish auth cancellation/failure from Keychain key-read failure.
   Future<List<int>?> retrieveBiometricMasterKey() async {
+    final result = await _retrieveBiometricMasterKeyInternal();
+    return result.masterKey;
+  }
+
+  /// Detailed variant of [retrieveBiometricMasterKey] returning explicit status.
+  Future<BiometricRetrieveResult> retrieveBiometricMasterKeyDetailed() async {
+    _lastRetrieveStatus = null;
+    final key = await retrieveBiometricMasterKey();
+    if (key != null) {
+      return BiometricRetrieveResult(
+        status: BiometricRetrieveStatus.success,
+        masterKey: key,
+      );
+    }
+    return BiometricRetrieveResult(
+      status: _lastRetrieveStatus ?? BiometricRetrieveStatus.authFailedOrCancelled,
+    );
+  }
+
+  Future<BiometricRetrieveResult> _retrieveBiometricMasterKeyInternal() async {
+    _lastRetrieveStatus = null;
     final bool isEnabled = await isBiometricUnlockEnabled();
-    if (!isEnabled) return null;
+    if (!isEnabled) {
+      _lastRetrieveStatus = BiometricRetrieveStatus.disabled;
+      return const BiometricRetrieveResult(
+        status: BiometricRetrieveStatus.disabled,
+      );
+    }
 
     final bool authenticated = await authenticate(
       reason: 'MultiPad kasanızın şifresini çözmek için Touch ID / Parmak izinizi okutun',
     );
 
-    if (authenticated) {
-      try {
-        final String? keyBase64 = await _secureStorage.read(key: AppConstants.keyBiometricMasterKey);
-        if (keyBase64 != null) {
-          return base64Decode(keyBase64);
-        }
-      } catch (e) {
-        debugPrint('SecureStorage retrieve key error: $e');
-      }
+    if (!authenticated) {
+      _lastRetrieveStatus = BiometricRetrieveStatus.authFailedOrCancelled;
+      return const BiometricRetrieveResult(
+        status: BiometricRetrieveStatus.authFailedOrCancelled,
+      );
     }
-    return null;
+
+    try {
+      final String? keyBase64 =
+          await _secureStorage.read(key: AppConstants.keyBiometricMasterKey);
+      if (keyBase64 != null) {
+        final decoded = base64Decode(keyBase64);
+        _lastRetrieveStatus = BiometricRetrieveStatus.success;
+        return BiometricRetrieveResult(
+          status: BiometricRetrieveStatus.success,
+          masterKey: decoded,
+        );
+      }
+      _lastRetrieveStatus = BiometricRetrieveStatus.keyMissingOrUnreadable;
+      return const BiometricRetrieveResult(
+        status: BiometricRetrieveStatus.keyMissingOrUnreadable,
+      );
+    } catch (e) {
+      debugPrint('SecureStorage retrieve key error: $e');
+      _lastRetrieveStatus = BiometricRetrieveStatus.keyMissingOrUnreadable;
+      return BiometricRetrieveResult(
+        status: BiometricRetrieveStatus.keyMissingOrUnreadable,
+        error: e,
+      );
+    }
   }
 }

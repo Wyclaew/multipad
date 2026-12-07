@@ -64,7 +64,12 @@ class _CustomFieldsEditorState extends State<CustomFieldsEditor> {
           children: [
             Expanded(
               child: Text(
-                l10n.tr('Özel Alanlar (${widget.fields.length})', 'Custom Fields (${widget.fields.length})'),
+                widget.fields.isEmpty
+                    ? l10n.tr('Özel Alanlar', 'Custom Fields')
+                    : l10n.tr(
+                        'Özel Alanlar (${widget.fields.length})',
+                        'Custom Fields (${widget.fields.length})',
+                      ),
                 style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
                 overflow: TextOverflow.ellipsis,
               ),
@@ -76,15 +81,7 @@ class _CustomFieldsEditorState extends State<CustomFieldsEditor> {
             ),
           ],
         ),
-        if (widget.fields.isEmpty)
-          Text(
-            l10n.tr(
-              'IBAN, kurtarma kodu, güvenlik sorusu gibi ek alanlar ekleyebilirsiniz.',
-              'Add extra fields like IBAN, recovery code, or security questions.',
-            ),
-            style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
-          )
-        else
+        if (widget.fields.isNotEmpty)
           ...widget.fields.map((field) {
             final revealed = !field.isHidden || _revealedIds.contains(field.id);
             final actionButtons = <Widget>[
@@ -222,7 +219,7 @@ class _CustomFieldDialogState extends State<_CustomFieldDialog> {
             TextField(
               controller: _labelController,
               decoration: InputDecoration(
-                labelText: l10n.tr('Alan Adı (örn. IBAN, Güvenlik Sorusu)', 'Field Label'),
+                labelText: l10n.tr('Alan Adı', 'Field Name'),
               ),
             ),
             const SizedBox(height: 12),
@@ -237,7 +234,7 @@ class _CustomFieldDialogState extends State<_CustomFieldDialog> {
             const SizedBox(height: 8),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: Text(l10n.tr('Değeri Maskele (Gizli Alan)', 'Mask Value (Hidden)')),
+              title: Text(l10n.tr('Değeri Maskele', 'Mask Value')),
               value: _isHidden,
               onChanged: (v) => setState(() => _isHidden = v),
             ),

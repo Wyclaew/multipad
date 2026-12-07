@@ -11,6 +11,8 @@ import '../services/browser_bridge_service.dart';
 import '../services/clipboard_service.dart';
 import '../services/native_bridge_service.dart';
 import '../services/totp_service.dart';
+import '../services/totp_ticker_service.dart';
+import 'vault_item_icon.dart';
 
 class _QuickSearchAction {
   final String label;
@@ -154,7 +156,7 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
   final TextEditingController _pinController = TextEditingController();
   final TextEditingController _mfaController = TextEditingController();
   late final FocusNode _focusNode;
-  Timer? _totpTimer;
+  StreamSubscription<int>? _totpTickerSub;
 
   QuickSearchContext? _quickContext;
   bool _showAllItems = false;
@@ -174,9 +176,6 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
     _quickContext = widget.quickSearchContext ??
         NativeBridgeService.consumeLastQuickSearchContext();
     _focusNode = FocusNode(onKeyEvent: _handleKeyEvent);
-    _totpTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final auth = context.read<AuthProvider>();
@@ -191,9 +190,21 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
     });
   }
 
+  void _syncTotpTicker(bool hasVisibleTotp) {
+    if (hasVisibleTotp && _totpTickerSub == null) {
+      _totpTickerSub = TotpTickerService.instance.subscribe((_) {
+        if (mounted) setState(() {});
+      });
+    } else if (!hasVisibleTotp && _totpTickerSub != null) {
+      _totpTickerSub?.cancel();
+      _totpTickerSub = null;
+    }
+  }
+
   @override
   void dispose() {
-    _totpTimer?.cancel();
+    _totpTickerSub?.cancel();
+    _totpTickerSub = null;
     _queryController.dispose();
     _scrollController.dispose();
     _emailController.dispose();
@@ -943,6 +954,7 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
     final vault = context.watch<VaultProvider>();
 
     if (!auth.isUnlocked) {
+      _syncTotpTicker(false);
       return _buildLockedDialog(context, auth, theme, l10n);
     }
 
@@ -950,6 +962,8 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
 
     final q = _queryController.text.trim().toLowerCase();
     final matches = _filterMatches(vault.items, q);
+    final hasVisibleTotp = matches.any((m) => m.totpSecret.trim().isNotEmpty);
+    _syncTotpTicker(hasVisibleTotp);
     final strongContextCount = (_quickContext != null && _hasContextFilterTarget)
         ? QuickSearchDialog.findStrongContextMatches(
             vault.items,
@@ -1129,11 +1143,16 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
                                   crossAxisAlignment: CrossAxisAlignment.stretch,
                                   children: [
                                     ListTile(
-                                      leading: Icon(
-                                        _iconFor(item.type),
-                                        color: isCardSelected
+                                      leading: VaultItemIcon(
+                                        item: item,
+                                        size: 36,
+                                        borderRadius: 9,
+                                        fallbackIcon: _iconFor(item.type),
+                                        fallbackColor: isCardSelected
                                             ? theme.colorScheme.primary
-                                            : null,
+                                            : VaultItemIcon.defaultColorForType(
+                                                item.type,
+                                              ),
                                       ),
                                       title: Text(
                                         item.title.isEmpty

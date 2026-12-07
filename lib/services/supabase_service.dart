@@ -10,13 +10,31 @@ class SupabaseService {
   static bool _hasSdkInitialized = false;
   static String? _initializedUrl;
   static String? _initializedAnonKey;
+  static Future<bool>? _inFlightInit;
+  static String? _inFlightConfigKey;
+
+  @visibleForTesting
+  static Future<void> Function(String url, String anonKey)? debugSdkInitializer;
+
+  @visibleForTesting
+  static void resetForTesting() {
+    _client = null;
+    _isInitialized = false;
+    _hasSdkInitialized = false;
+    _initializedUrl = null;
+    _initializedAnonKey = null;
+    _inFlightInit = null;
+    _inFlightConfigKey = null;
+    debugSdkInitializer = null;
+  }
 
   static SupabaseClient? get client => _client;
   static bool get isInitialized => _isInitialized;
   static User? get currentUser => _client?.auth.currentUser;
 
   /// Initializes Supabase with either saved configuration, constants, or user-supplied config.
-  /// Supports clean dynamic re-initialization (e.g. during cross-device pairing).
+  /// Supports clean dynamic re-initialization (e.g. during cross-device pairing) and serializes
+  /// concurrent initialization attempts so startup + background biometric reconnect never race.
   static Future<bool> initialize({String? customUrl, String? customAnonKey}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -40,17 +58,55 @@ class SupabaseService {
         await prefs.setString(AppConstants.keySupabaseAnonKey, anonKey);
       }
 
+      final configKey = '$url|$anonKey';
+
+      // Coalesce identical concurrent initialization calls
+      if (_inFlightInit != null) {
+        if (_inFlightConfigKey == configKey) {
+          return await _inFlightInit!;
+        }
+        // Wait for any in-flight initialization with different credentials before switching
+        try {
+          await _inFlightInit!;
+        } catch (_) {}
+      }
+
       // Idempotent fast path if already initialized with same credentials
       if (_hasSdkInitialized &&
           _initializedUrl == url &&
           _initializedAnonKey == anonKey &&
-          _client != null) {
+          (_client != null || debugSdkInitializer != null)) {
         _isInitialized = true;
         return true;
       }
 
+      final initFuture = _performInitialize(url: url, anonKey: anonKey);
+      _inFlightInit = initFuture;
+      _inFlightConfigKey = configKey;
+      try {
+        return await initFuture;
+      } finally {
+        if (identical(_inFlightInit, initFuture)) {
+          _inFlightInit = null;
+          _inFlightConfigKey = null;
+        }
+      }
+    } catch (e) {
+      debugPrint('Supabase initialize error: $e');
+      if (!_hasSdkInitialized || _client == null) {
+        _isInitialized = false;
+      }
+      return false;
+    }
+  }
+
+  static Future<bool> _performInitialize({
+    required String url,
+    required String anonKey,
+  }) async {
+    try {
       // Dispose previous instance if switching projects dynamically
-      if (_hasSdkInitialized) {
+      if (_hasSdkInitialized && debugSdkInitializer == null) {
         try {
           await Supabase.instance.dispose();
         } catch (e) {
@@ -58,6 +114,15 @@ class SupabaseService {
         }
         _hasSdkInitialized = false;
         _client = null;
+      }
+
+      if (debugSdkInitializer != null) {
+        await debugSdkInitializer!(url, anonKey);
+        _hasSdkInitialized = true;
+        _initializedUrl = url;
+        _initializedAnonKey = anonKey;
+        _isInitialized = true;
+        return true;
       }
 
       await Supabase.initialize(
@@ -74,7 +139,9 @@ class SupabaseService {
       return true;
     } catch (e) {
       debugPrint('Supabase initialize error: $e');
-      _isInitialized = false;
+      if (!_hasSdkInitialized || _client == null) {
+        _isInitialized = false;
+      }
       return false;
     }
   }
@@ -293,13 +360,18 @@ class SupabaseService {
     return channel;
   }
 
-  /// Fetch all encrypted vault attachments (including deletion tombstones for sync).
+  /// Column projection for lightweight attachment sync diffing (omits ciphertext/iv/mac blobs).
+  static const String attachmentMetadataColumns =
+      'id, item_id, file_name, mime_type, size_bytes, sha256, is_deleted, created_at, updated_at';
+
+  /// Fetch attachment metadata only (including deletion tombstones) for lightweight sync diffing.
+  /// Full ciphertext blobs are fetched on-demand via [fetchVaultAttachmentById].
   Future<List<Map<String, dynamic>>> fetchVaultAttachments() async {
     if (_client == null || currentUser == null) return [];
 
     final response = await _client!
         .from('vault_attachments')
-        .select()
+        .select(attachmentMetadataColumns)
         .eq('user_id', currentUser!.id)
         .order('created_at', ascending: true);
 
@@ -385,5 +457,144 @@ class SupabaseService {
         .subscribe();
 
     return channel;
+  }
+
+  // --- Connected Devices & Per-Device Session Management ---
+
+  /// Registers or refreshes the current device row via hardened SECURITY DEFINER RPC.
+  /// Silently no-ops if the `user_devices` migration is not yet deployed on the server.
+  Future<bool> registerCurrentDevice({
+    required String deviceId,
+    required String deviceName,
+    required String platform,
+    required String appVersion,
+  }) async {
+    if (_client == null || currentUser == null) return false;
+    try {
+      await _client!.rpc(
+        'register_user_device',
+        params: {
+          'p_device_id': deviceId,
+          'p_device_name': deviceName,
+          'p_platform': platform,
+          'p_app_version': appVersion,
+        },
+      );
+      return true;
+    } catch (e) {
+      debugPrint('registerCurrentDevice notice: $e');
+      return false;
+    }
+  }
+
+  /// Lists active (non-revoked) devices for the authenticated user.
+  /// Returns `null` when the `user_devices` table/migration is unavailable on the server.
+  Future<List<Map<String, dynamic>>?> fetchConnectedDevices() async {
+    if (_client == null || currentUser == null) return [];
+    try {
+      final response = await _client!
+          .from('user_devices')
+          .select(
+            'id, device_id, device_name, platform, app_version, is_revoked, revoked_at, last_seen_at, created_at',
+          )
+          .eq('user_id', currentUser!.id)
+          .eq('is_revoked', false)
+          .order('last_seen_at', ascending: false);
+      return List<Map<String, dynamic>>.from(response);
+    } on PostgrestException catch (e) {
+      if (_isMissingSchemaObjectError(e)) {
+        return null;
+      }
+      rethrow;
+    } catch (e) {
+      final lower = e.toString().toLowerCase();
+      if (lower.contains('user_devices') &&
+          (lower.contains('does not exist') ||
+              lower.contains('could not find') ||
+              lower.contains('42p01') ||
+              lower.contains('pgrst205'))) {
+        return null;
+      }
+      rethrow;
+    }
+  }
+
+  /// Revokes a specific device session owned by the current user via hardened RPC.
+  Future<bool> revokeDeviceSession(String targetDeviceId) async {
+    if (_client == null || currentUser == null) {
+      throw Exception('Bulut oturumu aktif değil.');
+    }
+    final res = await _client!.rpc(
+      'revoke_user_session',
+      params: {'target_device_id': targetDeviceId},
+    );
+    return res == true;
+  }
+
+  /// Best-effort marks all OTHER device records as revoked (paired with `SignOutScope.others`).
+  Future<void> markOtherDevicesRevoked(String currentDeviceId) async {
+    if (_client == null || currentUser == null) return;
+    try {
+      await _client!
+          .from('user_devices')
+          .update({
+            'is_revoked': true,
+            'revoked_at': DateTime.now().toUtc().toIso8601String(),
+          })
+          .eq('user_id', currentUser!.id)
+          .neq('device_id', currentDeviceId);
+    } catch (e) {
+      debugPrint('markOtherDevicesRevoked notice: $e');
+    }
+  }
+
+  /// Checks whether [deviceId] has been marked revoked on the server.
+  /// Returns `false` if offline or if the `user_devices` migration is not yet installed.
+  Future<bool> isDeviceRevoked(String deviceId) async {
+    if (_client == null || currentUser == null || deviceId.isEmpty) {
+      return false;
+    }
+    try {
+      final row = await _client!
+          .from('user_devices')
+          .select('is_revoked')
+          .eq('user_id', currentUser!.id)
+          .eq('device_id', deviceId)
+          .maybeSingle();
+      if (row == null) return false;
+      return row['is_revoked'] == true;
+    } catch (e) {
+      debugPrint('isDeviceRevoked check notice: $e');
+      return false;
+    }
+  }
+
+  /// Listen to real-time revocation updates on `user_devices` table.
+  RealtimeChannel? subscribeToDeviceChanges(
+    void Function(PostgresChangePayload payload) onData,
+  ) {
+    if (_client == null || currentUser == null) return null;
+
+    final channel = _client!.channel('public:user_devices:${currentUser!.id}');
+    channel
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'user_devices',
+          callback: onData,
+        )
+        .subscribe();
+
+    return channel;
+  }
+
+  static bool _isMissingSchemaObjectError(PostgrestException e) {
+    final code = (e.code ?? '').toUpperCase();
+    final msg = e.message.toLowerCase();
+    return code == '42P01' ||
+        code == 'PGRST205' ||
+        code == 'PGRST202' ||
+        msg.contains('does not exist') ||
+        msg.contains('could not find the table');
   }
 }

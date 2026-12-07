@@ -28,6 +28,9 @@ class MultiPadAccessibilityService : AccessibilityService() {
         private const val PENDING_FILL_POLL_INTERVAL_MS = 150L
         private const val PENDING_FILL_MAX_ATTEMPTS = 25
         private const val PENDING_FILL_WAIT_FOR_FIELDS_MS = 1500L
+        internal const val ACTIVE_QUICK_FILL_EVENT_TYPES =
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
 
         var instance: MultiPadAccessibilityService? = null
             private set
@@ -36,11 +39,18 @@ class MultiPadAccessibilityService : AccessibilityService() {
             get() = instance != null
 
         private val pendingQueue = PendingQuickFillQueue()
+        private val eventGate = AccessibilityEventGate(
+            queue = pendingQueue,
+            activeEventMask = ACTIVE_QUICK_FILL_EVENT_TYPES,
+        )
 
         fun queuePendingQuickFill(payload: PendingQuickFillPayload?) {
             pendingQueue.enqueue(payload)
-            if (payload != null) {
-                instance?.schedulePendingFillPolling()
+            val svc = instance
+            if (payload != null && payload.hasAnyCredential) {
+                svc?.enableActivePendingFillWindow()
+            } else {
+                svc?.disableIdleEventsAndCancelPolling()
             }
         }
     }
@@ -63,15 +73,26 @@ class MultiPadAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var shadePollRunnable: Runnable? = null
     private var pendingFillRunnable: Runnable? = null
+    private var eventWindowTimeoutRunnable: Runnable? = null
     private var pendingFillStartedAtMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        // Zero-event idle mode: ensure eventTypes = 0 unless a valid pending Quick Fill exists.
+        applyServiceEventTypes(eventGate.computeDesiredEventTypes())
+        if (pendingQueue.peekValid() != null) {
+            enableActivePendingFillWindow()
+        } else {
+            eventGate.forceIdle(::applyServiceEventTypes)
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (pendingQueue.peekValid() == null) return
+        if (pendingQueue.peekValid() == null) {
+            disableIdleEventsAndCancelPolling()
+            return
+        }
         val type = event?.eventType ?: return
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -87,11 +108,72 @@ class MultiPadAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         cancelShadePoll()
         cancelPendingFillPoll()
+        cancelEventWindowTimeout()
+        eventGate.forceIdle(::applyServiceEventTypes)
         mainHandler.removeCallbacksAndMessages(null)
         if (instance == this) {
             instance = null
         }
         super.onDestroy()
+    }
+
+    private fun applyServiceEventTypes(eventTypes: Int) {
+        try {
+            val info = serviceInfo ?: return
+            if (info.eventTypes != eventTypes) {
+                info.eventTypes = eventTypes
+                serviceInfo = info
+            }
+        } catch (_: Exception) {
+            // Safe guard if service is disconnecting
+        }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun enableActivePendingFillWindow() {
+        runOnMain {
+            eventGate.sync(applyEventTypes = ::applyServiceEventTypes)
+            scheduleEventWindowTimeout()
+            schedulePendingFillPolling()
+        }
+    }
+
+    private fun disableIdleEventsAndCancelPolling() {
+        runOnMain {
+            cancelPendingFillPoll()
+            cancelEventWindowTimeout()
+            eventGate.sync(applyEventTypes = ::applyServiceEventTypes)
+            if (pendingQueue.peekValid() == null) {
+                eventGate.forceIdle(::applyServiceEventTypes)
+                applyServiceEventTypes(0)
+            }
+        }
+    }
+
+    private fun scheduleEventWindowTimeout() {
+        cancelEventWindowTimeout()
+        val timeout = Runnable {
+            eventWindowTimeoutRunnable = null
+            if (pendingQueue.peekValid() == null) {
+                cancelPendingFillPoll()
+                eventGate.forceIdle(::applyServiceEventTypes)
+                applyServiceEventTypes(0)
+            }
+        }
+        eventWindowTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, PendingQuickFillPayload.DEFAULT_TTL_MS + 500L)
+    }
+
+    private fun cancelEventWindowTimeout() {
+        eventWindowTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        eventWindowTimeoutRunnable = null
     }
 
     /**
@@ -139,6 +221,7 @@ class MultiPadAccessibilityService : AccessibilityService() {
             override fun run() {
                 if (pendingQueue.peekValid() == null) {
                     pendingFillRunnable = null
+                    disableIdleEventsAndCancelPolling()
                     return
                 }
                 if (tryExecutePendingQuickFill()) {
@@ -164,7 +247,7 @@ class MultiPadAccessibilityService : AccessibilityService() {
 
     private fun tryExecutePendingQuickFill(): Boolean {
         val pending = pendingQueue.peekValid() ?: run {
-            cancelPendingFillPoll()
+            disableIdleEventsAndCancelPolling()
             return true
         }
 
@@ -191,8 +274,11 @@ class MultiPadAccessibilityService : AccessibilityService() {
         }
 
         // Atomically consume before injecting to guarantee single-use execution
-        val consumed = pendingQueue.consume() ?: return true
-        cancelPendingFillPoll()
+        val consumed = pendingQueue.consume() ?: run {
+            disableIdleEventsAndCancelPolling()
+            return true
+        }
+        disableIdleEventsAndCancelPolling()
 
         val syntheticEntry = AutofillCredentialEntry(
             id = "quick_fill_pending",

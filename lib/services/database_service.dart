@@ -39,8 +39,14 @@ class DatabaseService {
 
   static Future<Database> get database async {
     if (_db != null && _db!.isOpen) return _db!;
-    _initFuture ??= _openAndMigrate();
-    return _initFuture!;
+    final future = _initFuture ??= _openAndMigrate().catchError((
+      Object error,
+      StackTrace stackTrace,
+    ) {
+      _initFuture = null;
+      Error.throwWithStackTrace(error, stackTrace);
+    });
+    return future;
   }
 
   static Future<Database> _openAndMigrate() async {
@@ -49,12 +55,15 @@ class DatabaseService {
     final String dbPath;
     if (_testDbPathOverride != null) {
       dbPath = _testDbPathOverride!;
-    } else if (Platform.isWindows || Platform.isLinux) {
+    } else if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       final supportDir = await getApplicationSupportDirectory();
       if (!supportDir.existsSync()) {
         supportDir.createSync(recursive: true);
       }
       dbPath = p.join(supportDir.path, 'multipad_vault.db');
+      if (Platform.isMacOS) {
+        await migrateLegacyMacOsDatabaseIfNeeded(targetDbPath: dbPath);
+      }
     } else {
       final databasesPath = await getDatabasesPath();
       dbPath = p.join(databasesPath, 'multipad_vault.db');
@@ -152,6 +161,121 @@ class DatabaseService {
     await _migrateFromSharedPreferencesIfNeeded(db);
     _db = db;
     return db;
+  }
+
+  /// Guarded one-time macOS migration from legacy `sqflite_darwin` default (`~/Documents/multipad_vault.db`)
+  /// to Application Support (`~/Library/Application Support/com.multipad.multipad/multipad_vault.db`).
+  ///
+  /// Never touches `~/Documents` if:
+  /// - Migration flag `multipad_macos_db_migrated_v1` is already set, OR
+  /// - User has no existing vault (`keyMasterSalt` is unset/empty), OR
+  /// - Target database already exists in Application Support.
+  @visibleForTesting
+  static Future<bool> migrateLegacyMacOsDatabaseIfNeeded({
+    required String targetDbPath,
+    SharedPreferences? prefsOverride,
+    Future<String> Function()? legacyDatabasesPathProvider,
+  }) async {
+    try {
+      final prefs = prefsOverride ?? await SharedPreferences.getInstance();
+      if (prefs.getBool(AppConstants.keyMacOsDbMigrated) == true) {
+        return false;
+      }
+
+      final salt = prefs.getString(AppConstants.keyMasterSalt);
+      final hasExistingVault = salt != null && salt.isNotEmpty;
+      final targetFile = File(targetDbPath);
+
+      if (!hasExistingVault || targetFile.existsSync()) {
+        await prefs.setBool(AppConstants.keyMacOsDbMigrated, true);
+        return false;
+      }
+
+      final legacyDirPath = legacyDatabasesPathProvider != null
+          ? await legacyDatabasesPathProvider()
+          : await getDatabasesPath();
+      final legacyDbPath = p.join(legacyDirPath, 'multipad_vault.db');
+
+      if (p.equals(legacyDbPath, targetDbPath)) {
+        await prefs.setBool(AppConstants.keyMacOsDbMigrated, true);
+        return false;
+      }
+
+      final legacyFile = File(legacyDbPath);
+      if (!legacyFile.existsSync()) {
+        await prefs.setBool(AppConstants.keyMacOsDbMigrated, true);
+        return false;
+      }
+
+      final targetParent = targetFile.parent;
+      if (!targetParent.existsSync()) {
+        targetParent.createSync(recursive: true);
+      }
+
+      final tempPath = '$targetDbPath.migrating';
+      final tempFile = File(tempPath);
+      if (tempFile.existsSync()) {
+        tempFile.deleteSync();
+      }
+      for (final suffix in const ['-wal', '-shm']) {
+        final tempSidecar = File('$targetDbPath$suffix.migrating');
+        if (tempSidecar.existsSync()) {
+          tempSidecar.deleteSync();
+        }
+      }
+
+      await legacyFile.copy(tempPath);
+
+      final stagedSidecars = <String>[];
+      for (final suffix in const ['-wal', '-shm']) {
+        final legacySidecar = File('$legacyDbPath$suffix');
+        if (legacySidecar.existsSync()) {
+          final tempSidecarPath = '$targetDbPath$suffix.migrating';
+          await legacySidecar.copy(tempSidecarPath);
+          stagedSidecars.add(suffix);
+        }
+      }
+
+      await tempFile.rename(targetDbPath);
+      for (final suffix in stagedSidecars) {
+        final tempSidecar = File('$targetDbPath$suffix.migrating');
+        final targetSidecar = File('$targetDbPath$suffix');
+        if (tempSidecar.existsSync() && !targetSidecar.existsSync()) {
+          await tempSidecar.rename(targetSidecar.path);
+        } else if (tempSidecar.existsSync()) {
+          tempSidecar.deleteSync();
+        }
+      }
+      await prefs.setBool(AppConstants.keyMacOsDbMigrated, true);
+      return true;
+    } catch (e) {
+      debugPrint('macOS legacy DB migration warning: $e');
+      try {
+        for (final candidate in [
+          '$targetDbPath.migrating',
+          '$targetDbPath-wal.migrating',
+          '$targetDbPath-shm.migrating',
+        ]) {
+          final f = File(candidate);
+          if (f.existsSync()) {
+            f.deleteSync();
+          }
+        }
+        if (!File(targetDbPath).existsSync()) {
+          for (final suffix in const ['-wal', '-shm']) {
+            final orphan = File('$targetDbPath$suffix');
+            if (orphan.existsSync()) {
+              orphan.deleteSync();
+            }
+          }
+        }
+      } catch (_) {}
+      try {
+        final prefs = prefsOverride ?? await SharedPreferences.getInstance();
+        await prefs.setBool(AppConstants.keyMacOsDbMigrated, true);
+      } catch (_) {}
+      return false;
+    }
   }
 
   static Future<void> _migrateFromSharedPreferencesIfNeeded(Database db) async {

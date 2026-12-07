@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 import '../l10n/app_localizations.dart';
 import '../providers/auth_provider.dart';
@@ -31,22 +32,66 @@ class _AuthScreenState extends State<AuthScreen> {
   bool _isConfiguringSupabase = false;
   bool _preferArgon2idOnRegister = true;
   bool _hasAutoTriggeredBiometrics = false;
+  bool _hasUserEditedEmail = false;
+  bool _hasUserToggledPinMode = false;
+  bool _hasSyncedInitialAuthPrefs = false;
   Timer? _lockoutTicker;
 
   @override
   void initState() {
     super.initState();
+    NativeBridgeService.addWindowVisibilityListener(_handleWindowVisibilityChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final auth = context.read<AuthProvider>();
-      if (auth.currentUserEmail != null && auth.currentUserEmail!.isNotEmpty) {
-        _emailController.text = auth.currentUserEmail!;
-      }
-      _preferArgon2idOnRegister = auth.preferArgon2id;
-      _usePinMode = auth.isQuickPinEnabled;
+      _syncFromAuthProvider(auth);
       _syncLockoutTicker(auth);
       _maybeAutoTriggerBiometrics(auth);
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final auth = Provider.of<AuthProvider>(context);
+    _syncFromAuthProvider(auth);
+    _syncLockoutTicker(auth);
+    _maybeAutoTriggerBiometrics(auth);
+  }
+
+  void _handleWindowVisibilityChanged(bool isVisible) {
+    if (!mounted) return;
+    if (isVisible) {
+      final auth = context.read<AuthProvider>();
+      _maybeAutoTriggerBiometrics(auth);
+    }
+  }
+
+  void _syncFromAuthProvider(AuthProvider auth) {
+    if (!_hasUserEditedEmail &&
+        _emailController.text.isEmpty &&
+        auth.currentUserEmail != null &&
+        auth.currentUserEmail!.isNotEmpty) {
+      final email = auth.currentUserEmail!;
+      if (SchedulerBinding.instance.schedulerPhase ==
+          SchedulerPhase.persistentCallbacks) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _hasUserEditedEmail || _emailController.text.isNotEmpty) {
+            return;
+          }
+          _emailController.text = email;
+        });
+      } else {
+        _emailController.text = email;
+      }
+    }
+    if (!_hasUserToggledPinMode) {
+      _usePinMode = auth.isQuickPinEnabled;
+    }
+    if (!_hasSyncedInitialAuthPrefs && auth.isInitialLocalStateLoaded) {
+      _hasSyncedInitialAuthPrefs = true;
+      _preferArgon2idOnRegister = auth.preferArgon2id;
+    }
   }
 
   void _maybeAutoTriggerBiometrics(AuthProvider auth) {
@@ -54,6 +99,12 @@ class _AuthScreenState extends State<AuthScreen> {
     final isMobileOrMac = !kIsWeb &&
         (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
     if (!isMobileOrMac) return;
+    if (!NativeBridgeService.isWindowVisible) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle == AppLifecycleState.paused ||
+        lifecycle == AppLifecycleState.hidden) {
+      return;
+    }
     if (_isRegistering || _isConfiguringSupabase || _isLoading) return;
     if (auth.status == VaultLockStatus.mfaRequired || auth.isUnlocked) return;
     if (!auth.canUseBiometricsNow) return;
@@ -61,6 +112,10 @@ class _AuthScreenState extends State<AuthScreen> {
     _hasAutoTriggeredBiometrics = true;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
+      if (!NativeBridgeService.isWindowVisible) {
+        _hasAutoTriggeredBiometrics = false;
+        return;
+      }
       await auth.unlockWithBiometrics(isSilentAutoTrigger: true);
       if (mounted) _syncLockoutTicker(auth);
     });
@@ -85,6 +140,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
   @override
   void dispose() {
+    NativeBridgeService.removeWindowVisibilityListener(_handleWindowVisibilityChanged);
     _lockoutTicker?.cancel();
     _supabaseUrlController.dispose();
     _supabaseKeyController.dispose();
@@ -551,7 +607,7 @@ class _AuthScreenState extends State<AuthScreen> {
             icon: const Icon(Icons.fingerprint, size: 24),
             label: Text(
               l10n.tr(
-                'Biyometrik (Touch ID / Parmak İzi) ile Aç',
+                'Biyometrik ile Aç',
                 'Unlock with Biometrics',
               ),
             ),
@@ -579,7 +635,10 @@ class _AuthScreenState extends State<AuthScreen> {
             selected: {_usePinMode},
             onSelectionChanged: (s) {
               auth.clearError();
-              setState(() => _usePinMode = s.first);
+              setState(() {
+                _hasUserToggledPinMode = true;
+                _usePinMode = s.first;
+              });
             },
           ),
           const SizedBox(height: 16),
@@ -606,8 +665,9 @@ class _AuthScreenState extends State<AuthScreen> {
           TextField(
             controller: _emailController,
             keyboardType: TextInputType.emailAddress,
+            onChanged: (_) => _hasUserEditedEmail = true,
             decoration: InputDecoration(
-              labelText: l10n.tr('E-posta Adresi', 'Email Address'),
+              labelText: l10n.tr('E-posta', 'Email'),
               prefixIcon: const Icon(Icons.email_outlined),
             ),
           ),
@@ -619,7 +679,7 @@ class _AuthScreenState extends State<AuthScreen> {
               if (!_isRegistering && !_isLoading && !isLockedOut) _handleSubmit();
             },
             decoration: InputDecoration(
-              labelText: l10n.tr('Ana Parola (Master Password)', 'Master Password'),
+              labelText: l10n.tr('Ana Parola', 'Master Password'),
               prefixIcon: const Icon(Icons.lock_outline),
               suffixIcon: IconButton(
                 icon: Icon(
@@ -720,8 +780,8 @@ class _AuthScreenState extends State<AuthScreen> {
           icon: const Icon(Icons.devices_other, size: 18),
           label: Text(
             l10n.tr(
-              'Başka Cihazdan Aktar / Eşleştir',
-              'Transfer / Pair From Another Device',
+              'Cihaz Eşleştir',
+              'Pair Device',
             ),
             style: const TextStyle(fontSize: 13),
             overflow: TextOverflow.ellipsis,
@@ -739,8 +799,8 @@ class _AuthScreenState extends State<AuthScreen> {
           icon: const Icon(Icons.settings_ethernet, size: 16),
           label: Text(
             l10n.tr(
-              'Bulut Sunucu Ayarı (Supabase)',
-              'Cloud Server Settings (Supabase)',
+              'Bulut Sunucu Ayarı',
+              'Cloud Server Settings',
             ),
             style: const TextStyle(fontSize: 12),
             overflow: TextOverflow.ellipsis,

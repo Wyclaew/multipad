@@ -122,6 +122,8 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
 
   String _generated = "";
   double _entropyBits = 0.0;
+  bool _hasPendingPersist = false;
+  SettingsProvider? _settingsProvider;
 
   // 7,776-word official EFF large wordlist (12.92 bits of entropy per word)
   static final List<String> _wordList = _rawEffWords.split(" ");
@@ -131,19 +133,82 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
   @override
   void initState() {
     super.initState();
-    _generate();
+    _loadPersistedSettings();
+    _computeCurrent(recordToHistory: true);
   }
 
-  void _generate() {
+  @override
+  void dispose() {
+    if (_hasPendingPersist) {
+      _persistSettings();
+    }
+    super.dispose();
+  }
+
+  void _loadPersistedSettings() {
+    try {
+      final s = context.read<SettingsProvider>();
+      _settingsProvider = s;
+      _mode = s.pwGenMode == 'passphrase'
+          ? GeneratorMode.passphrase
+          : GeneratorMode.password;
+      _length = s.pwGenLength;
+      _includeUpper = s.pwGenUppercase;
+      _includeLower = s.pwGenLowercase;
+      _includeNumbers = s.pwGenDigits;
+      _includeSymbols = s.pwGenSymbols;
+      if (!_includeUpper && !_includeLower && !_includeNumbers && !_includeSymbols) {
+        _includeLower = true;
+      }
+      _avoidAmbiguous = s.pwGenExcludeAmbiguous;
+      _wordCount = s.pwGenWordCount;
+      _separator = s.pwGenSeparator;
+      _capitalize = s.pwGenCapitalizeWords;
+      _includeNumberInPassphrase = s.pwGenIncludeNumber;
+    } catch (_) {}
+  }
+
+  void _persistSettings() {
+    _hasPendingPersist = false;
+    try {
+      final settings = _settingsProvider ?? (mounted ? context.read<SettingsProvider>() : null);
+      if (settings == null) return;
+      final modeStr = _mode == GeneratorMode.passphrase
+          ? 'passphrase'
+          : (_mode == GeneratorMode.password ? 'password' : null);
+      settings.savePasswordGeneratorSettings(
+        mode: modeStr,
+        length: _length,
+        uppercase: _includeUpper,
+        lowercase: _includeLower,
+        digits: _includeNumbers,
+        symbols: _includeSymbols,
+        excludeAmbiguous: _avoidAmbiguous,
+        wordCount: _wordCount,
+        separator: _separator,
+        capitalizeWords: _capitalize,
+        includeNumber: _includeNumberInPassphrase,
+      );
+    } catch (_) {}
+  }
+
+  void _computeCurrent({bool recordToHistory = true}) {
     if (_mode == GeneratorMode.history) return;
     if (_mode == GeneratorMode.password) {
-      _generatePassword();
+      _computePassword(recordToHistory: recordToHistory);
     } else {
-      _generatePassphrase();
+      _computePassphrase(recordToHistory: recordToHistory);
     }
   }
 
-  void _generatePassword() {
+  void _generate({bool recordToHistory = true}) {
+    if (_mode == GeneratorMode.history) return;
+    setState(() {
+      _computeCurrent(recordToHistory: recordToHistory);
+    });
+  }
+
+  void _computePassword({bool recordToHistory = true}) {
     String upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     String lower = "abcdefghijklmnopqrstuvwxyz";
     String numbers = "0123456789";
@@ -162,10 +227,8 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
     if (_includeSymbols) pool += symbols;
 
     if (pool.isEmpty) {
-      setState(() {
-        _generated = "";
-        _entropyBits = 0.0;
-      });
+      _generated = "";
+      _entropyBits = 0.0;
       return;
     }
 
@@ -192,22 +255,22 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
     final pass = chars.join();
     final entropy = _length * (log(pool.length) / ln2);
 
-    PasswordGeneratorDialog.recordGeneration(
-      GeneratedPasswordRecord(
-        password: pass,
-        mode: "password",
-        entropyBits: entropy,
-        timestamp: DateTime.now(),
-      ),
-    );
+    if (recordToHistory) {
+      PasswordGeneratorDialog.recordGeneration(
+        GeneratedPasswordRecord(
+          password: pass,
+          mode: "password",
+          entropyBits: entropy,
+          timestamp: DateTime.now(),
+        ),
+      );
+    }
 
-    setState(() {
-      _generated = pass;
-      _entropyBits = entropy;
-    });
+    _generated = pass;
+    _entropyBits = entropy;
   }
 
-  void _generatePassphrase() {
+  void _computePassphrase({bool recordToHistory = true}) {
     final random = Random.secure();
     final words = <String>[];
 
@@ -230,19 +293,28 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
     final wordEntropy = _wordCount * (log(_wordList.length) / ln2);
     final entropy = wordEntropy + (_includeNumberInPassphrase ? 6.6 : 0.0);
 
-    PasswordGeneratorDialog.recordGeneration(
-      GeneratedPasswordRecord(
-        password: pass,
-        mode: "passphrase",
-        entropyBits: entropy,
-        timestamp: DateTime.now(),
-      ),
-    );
+    if (recordToHistory) {
+      PasswordGeneratorDialog.recordGeneration(
+        GeneratedPasswordRecord(
+          password: pass,
+          mode: "passphrase",
+          entropyBits: entropy,
+          timestamp: DateTime.now(),
+        ),
+      );
+    }
 
-    setState(() {
-      _generated = pass;
-      _entropyBits = entropy;
-    });
+    _generated = pass;
+    _entropyBits = entropy;
+  }
+
+  bool _canDisablePool(bool currentlyEnabled) {
+    if (!currentlyEnabled) return true;
+    final activeCount = (_includeUpper ? 1 : 0) +
+        (_includeLower ? 1 : 0) +
+        (_includeNumbers ? 1 : 0) +
+        (_includeSymbols ? 1 : 0);
+    return activeCount > 1;
   }
 
   Color _getEntropyColor() {
@@ -256,7 +328,7 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
     if (_entropyBits < 45) return l10n.tr("Zayıf", "Weak");
     if (_entropyBits < 65) return l10n.tr("Orta", "Fair");
     if (_entropyBits < 90) return l10n.tr("Güçlü", "Strong");
-    return l10n.tr("Çok Güçlü (Askeri Düzey)", "Very Strong (Military-Grade)");
+    return l10n.tr("Çok Güçlü", "Very Strong");
   }
 
   String _getCrackTimeEstimate(AppLocalizations l10n) {
@@ -404,14 +476,22 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
 
     final header = Row(
       children: [
-        const Icon(Icons.shield_outlined, color: Colors.blueAccent),
-        const SizedBox(width: 8),
+        Container(
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primaryContainer.withValues(alpha: 0.65),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Icon(
+            Icons.password_rounded,
+            size: 20,
+            color: theme.colorScheme.primary,
+          ),
+        ),
+        const SizedBox(width: 10),
         Expanded(
           child: Text(
-            l10n.tr(
-              "Güvenli Şifre Motoru (EFF Diceware)",
-              "Secure Password Engine (EFF Diceware)",
-            ),
+            l10n.tr("Parola Üretici", "Password Generator"),
             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
           ),
         ),
@@ -423,6 +503,7 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
       ],
     );
 
+    final historyCount = PasswordGeneratorDialog.history.length;
     final contentBody = SingleChildScrollView(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -430,30 +511,37 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
         children: [
           // Segmented mode selector
           SegmentedButton<GeneratorMode>(
+            showSelectedIcon: false,
             segments: [
               ButtonSegment(
                 value: GeneratorMode.password,
-                label: Text(l10n.tr("Karakter Şifre", "Password")),
+                label: Text(l10n.tr("Parola", "Password")),
               ),
               ButtonSegment(
                 value: GeneratorMode.passphrase,
-                label: Text(l10n.tr("EFF Diceware", "Passphrase")),
+                label: Text(l10n.tr("Sözcük", "Passphrase")),
               ),
               ButtonSegment(
                 value: GeneratorMode.history,
                 label: Text(
-                  "${l10n.tr('Geçmiş', 'History')} (${PasswordGeneratorDialog.history.length})",
+                  historyCount > 0
+                      ? "${l10n.tr('Geçmiş', 'History')} ($historyCount)"
+                      : l10n.tr('Geçmiş', 'History'),
                 ),
               ),
             ],
             selected: {_mode},
             onSelectionChanged: (val) {
+              final nextMode = val.first;
               setState(() {
-                _mode = val.first;
-                if (_mode != GeneratorMode.history && _generated.isEmpty) {
-                  _generate();
+                _mode = nextMode;
+                if (_mode != GeneratorMode.history) {
+                  _computeCurrent(recordToHistory: true);
                 }
               });
+              if (_mode != GeneratorMode.history) {
+                _persistSettings();
+              }
             },
           ),
           const SizedBox(height: 16),
@@ -463,9 +551,12 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
             Container(
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: color.withValues(alpha: 0.6), width: 1.5),
+                color: theme.colorScheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: color.withValues(alpha: 0.45),
+                  width: 1.25,
+                ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -480,7 +571,7 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
                             fontFamily: "monospace",
                             fontSize: 15,
                             fontWeight: FontWeight.bold,
-                            letterSpacing: 1.2,
+                            letterSpacing: 1.1,
                           ),
                         ),
                       ),
@@ -501,148 +592,268 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
           ],
 
           if (_mode == GeneratorMode.password) ...[
-            // Password length slider (up to 256)
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(l10n.tr("Karakter Uzunluğu:", "Character Length:")),
-                Text("$_length", style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                Text(
+                  l10n.tr("Uzunluk", "Length"),
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.primaryContainer.withValues(
+                      alpha: 0.55,
+                    ),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    "$_length",
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13,
+                      color: theme.colorScheme.primary,
+                    ),
+                  ),
+                ),
               ],
             ),
             Slider(
+              key: const Key('pwgen_length_slider'),
               value: _length.toDouble(),
               min: 8,
               max: 256,
               divisions: 248,
               label: "$_length",
               onChanged: (val) {
+                final rounded = val.round();
+                if (rounded == _length) return;
                 setState(() {
-                  _length = val.round();
-                  _generate();
+                  _length = rounded;
+                  _hasPendingPersist = true;
+                  _computeCurrent(recordToHistory: false);
                 });
               },
-            ),
-            SwitchListTile(
-              title: Text(l10n.tr("Büyük Harfler (A-Z)", "Uppercase Letters (A-Z)")),
-              value: _includeUpper,
-              dense: true,
-              onChanged: (val) {
-                setState(() {
-                  _includeUpper = val;
-                  _generate();
-                });
+              onChangeEnd: (_) {
+                if (_generated.isNotEmpty) {
+                  PasswordGeneratorDialog.recordGeneration(
+                    GeneratedPasswordRecord(
+                      password: _generated,
+                      mode: "password",
+                      entropyBits: _entropyBits,
+                      timestamp: DateTime.now(),
+                    ),
+                  );
+                }
+                _persistSettings();
               },
             ),
-            SwitchListTile(
-              title: Text(l10n.tr("Küçük Harfler (a-z)", "Lowercase Letters (a-z)")),
-              value: _includeLower,
-              dense: true,
-              onChanged: (val) {
-                setState(() {
-                  _includeLower = val;
-                  _generate();
-                });
-              },
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilterChip(
+                  key: const Key('pwgen_chip_upper'),
+                  label: const Text("A-Z"),
+                  selected: _includeUpper,
+                  onSelected: (val) {
+                    if (!val && !_canDisablePool(_includeUpper)) return;
+                    setState(() {
+                      _includeUpper = val;
+                      _computeCurrent(recordToHistory: true);
+                    });
+                    _persistSettings();
+                  },
+                ),
+                FilterChip(
+                  key: const Key('pwgen_chip_lower'),
+                  label: const Text("a-z"),
+                  selected: _includeLower,
+                  onSelected: (val) {
+                    if (!val && !_canDisablePool(_includeLower)) return;
+                    setState(() {
+                      _includeLower = val;
+                      _computeCurrent(recordToHistory: true);
+                    });
+                    _persistSettings();
+                  },
+                ),
+                FilterChip(
+                  key: const Key('pwgen_chip_digits'),
+                  label: const Text("0-9"),
+                  selected: _includeNumbers,
+                  onSelected: (val) {
+                    if (!val && !_canDisablePool(_includeNumbers)) return;
+                    setState(() {
+                      _includeNumbers = val;
+                      _computeCurrent(recordToHistory: true);
+                    });
+                    _persistSettings();
+                  },
+                ),
+                FilterChip(
+                  key: const Key('pwgen_chip_symbols'),
+                  label: const Text("!@#"),
+                  selected: _includeSymbols,
+                  onSelected: (val) {
+                    if (!val && !_canDisablePool(_includeSymbols)) return;
+                    setState(() {
+                      _includeSymbols = val;
+                      _computeCurrent(recordToHistory: true);
+                    });
+                    _persistSettings();
+                  },
+                ),
+              ],
             ),
+            const SizedBox(height: 6),
             SwitchListTile(
-              title: Text(l10n.tr("Rakamlar (0-9)", "Numbers (0-9)")),
-              value: _includeNumbers,
-              dense: true,
-              onChanged: (val) {
-                setState(() {
-                  _includeNumbers = val;
-                  _generate();
-                });
-              },
-            ),
-            SwitchListTile(
-              title: Text(l10n.tr("Semboller (!@#\$%^&*)", "Symbols (!@#\$%^&*)")),
-              value: _includeSymbols,
-              dense: true,
-              onChanged: (val) {
-                setState(() {
-                  _includeSymbols = val;
-                  _generate();
-                });
-              },
-            ),
-            SwitchListTile(
-              title: Text(l10n.tr("Karışık Karakterleri Hariç Tut (0, O, l, 1, I)", "Exclude Ambiguous (0, O, l, 1, I)")),
+              key: const Key('pwgen_switch_ambiguous'),
+              contentPadding: EdgeInsets.zero,
+              title: Text(
+                l10n.tr("Benzer karakterleri hariç tut", "Exclude ambiguous"),
+              ),
               value: _avoidAmbiguous,
               dense: true,
               onChanged: (val) {
                 setState(() {
                   _avoidAmbiguous = val;
-                  _generate();
+                  _computeCurrent(recordToHistory: true);
                 });
+                _persistSettings();
               },
             ),
           ] else if (_mode == GeneratorMode.passphrase) ...[
-            // Passphrase options (EFF Diceware)
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(l10n.tr("Kelime Sayısı (EFF Diceware):", "Word Count (EFF Diceware):")),
-                Text("$_wordCount", style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                Text(
+                  l10n.tr("Kelime Sayısı", "Word Count"),
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.primaryContainer.withValues(
+                      alpha: 0.55,
+                    ),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    "$_wordCount",
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13,
+                      color: theme.colorScheme.primary,
+                    ),
+                  ),
+                ),
               ],
             ),
             Slider(
+              key: const Key('pwgen_wordcount_slider'),
               value: _wordCount.toDouble(),
               min: 3,
               max: 12,
               divisions: 9,
               label: "$_wordCount",
               onChanged: (val) {
+                final rounded = val.round();
+                if (rounded == _wordCount) return;
                 setState(() {
-                  _wordCount = val.round();
-                  _generate();
+                  _wordCount = rounded;
+                  _hasPendingPersist = true;
+                  _computeCurrent(recordToHistory: false);
                 });
               },
+              onChangeEnd: (_) {
+                if (_generated.isNotEmpty) {
+                  PasswordGeneratorDialog.recordGeneration(
+                    GeneratedPasswordRecord(
+                      password: _generated,
+                      mode: "passphrase",
+                      entropyBits: _entropyBits,
+                      timestamp: DateTime.now(),
+                    ),
+                  );
+                }
+                _persistSettings();
+              },
             ),
+            const SizedBox(height: 4),
+            Text(
+              l10n.tr("Ayırıcı", "Separator"),
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final sep in const [
+                  ('-', '-'),
+                  ('_', '_'),
+                  ('.', '.'),
+                  (' ', '␣'),
+                  ('#', '#'),
+                  ('/', '/'),
+                ])
+                  ChoiceChip(
+                    key: Key('pwgen_sep_${sep.$1}'),
+                    label: Text(sep.$2),
+                    selected: _separator == sep.$1,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) {
+                      setState(() {
+                        _separator = sep.$1;
+                        _computeCurrent(recordToHistory: true);
+                      });
+                      _persistSettings();
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
             SwitchListTile(
-              title: Text(l10n.tr("İlk Harfleri Büyüt (TitleCase)", "Capitalize (TitleCase)")),
+              key: const Key('pwgen_switch_capitalize'),
+              contentPadding: EdgeInsets.zero,
+              title: Text(l10n.tr("Baş harf büyük", "Capitalize words")),
               value: _capitalize,
               dense: true,
               onChanged: (val) {
                 setState(() {
                   _capitalize = val;
-                  _generate();
+                  _computeCurrent(recordToHistory: true);
                 });
+                _persistSettings();
               },
             ),
             SwitchListTile(
-              title: Text(l10n.tr("Rakam Ekle (+6.6 bit Entropi)", "Add Number (+6.6 bit Entropy)")),
+              key: const Key('pwgen_switch_number'),
+              contentPadding: EdgeInsets.zero,
+              title: Text(l10n.tr("Rakam ekle", "Include number")),
               value: _includeNumberInPassphrase,
               dense: true,
               onChanged: (val) {
                 setState(() {
                   _includeNumberInPassphrase = val;
-                  _generate();
+                  _computeCurrent(recordToHistory: true);
                 });
+                _persistSettings();
               },
-            ),
-            ListTile(
-              title: Text(l10n.tr("Kelime Ayırıcı:", "Word Separator:")),
-              trailing: DropdownButton<String>(
-                value: _separator,
-                underline: const SizedBox(),
-                items: [
-                  DropdownMenuItem(value: "-", child: Text(l10n.tr("Tire (-)", "Hyphen (-)"))),
-                  DropdownMenuItem(value: "_", child: Text(l10n.tr("Alt Çizgi (_)", "Underscore (_)"))),
-                  DropdownMenuItem(value: ".", child: Text(l10n.tr("Nokta (.)", "Dot (.)"))),
-                  DropdownMenuItem(value: " ", child: Text(l10n.tr("Boşluk ( )", "Space ( )"))),
-                  DropdownMenuItem(value: "#", child: Text(l10n.tr("Kare (#)", "Hash (#)"))),
-                  DropdownMenuItem(value: "/", child: Text(l10n.tr("Bölü (/)", "Slash (/)"))),
-                ],
-                onChanged: (val) {
-                  if (val != null) {
-                    setState(() {
-                      _separator = val;
-                      _generate();
-                    });
-                  }
-                },
-              ),
             ),
           ] else ...[
             // History Ring Buffer View (last 50 generations)
@@ -651,10 +862,9 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
               children: [
                 Expanded(
                   child: Text(
-                    l10n.tr(
-                      "Son Üretilen Şifreler (${PasswordGeneratorDialog.history.length}/${PasswordGeneratorDialog.maxHistorySize})",
-                      "Recent Passwords (${PasswordGeneratorDialog.history.length}/${PasswordGeneratorDialog.maxHistorySize})",
-                    ),
+                    historyCount > 0
+                        ? "${l10n.tr('Son Üretilenler', 'Recent')} ($historyCount)"
+                        : l10n.tr('Son Üretilenler', 'Recent'),
                     style: const TextStyle(fontWeight: FontWeight.bold),
                   ),
                 ),
@@ -676,7 +886,7 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
                 padding: const EdgeInsets.all(24),
                 alignment: Alignment.center,
                 child: Text(
-                  l10n.tr("Henüz kaydedilmiş üretim geçmişi yok.", "No generation history saved yet."),
+                  l10n.tr("Geçmiş boş.", "History is empty."),
                   style: TextStyle(color: theme.colorScheme.outline),
                 ),
               )
@@ -701,7 +911,7 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
                         ),
                       ),
                       subtitle: Text(
-                        "${record.mode == "passphrase" ? "Diceware" : l10n.tr("Karakter", "Character")} • ${record.entropyBits.toStringAsFixed(1)} bit",
+                        "${record.mode == "passphrase" ? l10n.tr("Sözcük", "Passphrase") : l10n.tr("Parola", "Password")} • ${record.entropyBits.toStringAsFixed(0)} bit",
                         style: const TextStyle(fontSize: 11),
                       ),
                       trailing: Row(
@@ -737,8 +947,11 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
                               setState(() {
                                 _generated = record.password;
                                 _entropyBits = record.entropyBits;
-                                _mode = record.mode == "passphrase" ? GeneratorMode.passphrase : GeneratorMode.password;
+                                _mode = record.mode == "passphrase"
+                                    ? GeneratorMode.passphrase
+                                    : GeneratorMode.password;
                               });
+                              _persistSettings();
                             },
                           ),
                         ],
@@ -760,35 +973,38 @@ class _PasswordGeneratorDialogState extends State<PasswordGeneratorDialog> {
       OutlinedButton.icon(
         icon: const Icon(Icons.copy, size: 16),
         label: Text(l10n.copy),
-        onPressed: () async {
-          if (_generated.isNotEmpty) {
-            int timeout = ClipboardService.defaultTimeoutSeconds;
-            try {
-              timeout = context.read<SettingsProvider>().clipboardTimeoutSeconds;
-            } catch (_) {}
-            await ClipboardService.copySecurely(
-              _generated,
-              timeoutSeconds: timeout,
-            );
-            if (context.mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    l10n.copiedWithTimeout(
-                      l10n.tr("Şifre", "Password"),
-                      timeout,
+        onPressed: _generated.isEmpty
+            ? null
+            : () async {
+                int timeout = ClipboardService.defaultTimeoutSeconds;
+                try {
+                  timeout =
+                      context.read<SettingsProvider>().clipboardTimeoutSeconds;
+                } catch (_) {}
+                await ClipboardService.copySecurely(
+                  _generated,
+                  timeoutSeconds: timeout,
+                );
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        l10n.copiedWithTimeout(
+                          l10n.tr("Şifre", "Password"),
+                          timeout,
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-              );
-            }
-          }
-        },
+                  );
+                }
+              },
       ),
       FilledButton.icon(
         icon: const Icon(Icons.check, size: 18),
         label: Text(l10n.tr("Kullan", "Use Password")),
-        onPressed: () => Navigator.of(context).pop(_generated),
+        onPressed: _generated.isEmpty
+            ? null
+            : () => Navigator.of(context).pop(_generated),
       ),
     ];
 

@@ -6,9 +6,11 @@ import 'package:url_launcher/url_launcher.dart';
 import '../l10n/app_localizations.dart';
 import '../models/vault_item.dart';
 import '../providers/settings_provider.dart';
+import '../screens/secret_editor_screen.dart';
 import '../services/clipboard_service.dart';
 import '../services/totp_service.dart';
 import '../services/totp_ticker_service.dart';
+import 'vault_item_icon.dart';
 
 class CredentialDetailPane extends StatefulWidget {
   final VaultItem item;
@@ -32,6 +34,7 @@ class CredentialDetailPane extends StatefulWidget {
 
 class _CredentialDetailPaneState extends State<CredentialDetailPane> {
   bool _isPasswordMasked = true;
+  bool _fallbackSecretMasked = true;
   bool _isCardCvvMasked = true;
   bool _isSeedPhraseMasked = true;
   bool _isWifiPasswordMasked = true;
@@ -53,6 +56,15 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
   @override
   void didUpdateWidget(covariant CredentialDetailPane oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.id != widget.item.id) {
+      _isPasswordMasked = true;
+      _isCardCvvMasked = true;
+      _isSeedPhraseMasked = true;
+      _isWifiPasswordMasked = true;
+      _isServerPasswordMasked = true;
+      _isDbPasswordMasked = true;
+      _maskedCustomFields.clear();
+    }
     if (oldWidget.item.id != widget.item.id ||
         oldWidget.item.totpSecret != widget.item.totpSecret) {
       _totpSubscription?.cancel();
@@ -209,12 +221,17 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
                 _buildActionChips(theme, l10n, item),
                 const SizedBox(height: 16),
 
+                // Secret Key Section (uses persisted secretValueObscured preference)
+                if (item.type == VaultItemType.secret)
+                  _buildSecretSection(theme, l10n, item),
+
                 // Credentials (Username, Password, TOTP, Website)
-                if (item.type == VaultItemType.credential ||
-                    item.username.isNotEmpty ||
-                    item.password.isNotEmpty ||
-                    item.totpSecret.isNotEmpty ||
-                    item.website.isNotEmpty)
+                if (item.type != VaultItemType.secret &&
+                    (item.type == VaultItemType.credential ||
+                        item.username.isNotEmpty ||
+                        item.password.isNotEmpty ||
+                        item.totpSecret.isNotEmpty ||
+                        item.website.isNotEmpty))
                   _buildCredentialSection(theme, l10n, item),
 
                 // Passkey Section
@@ -293,17 +310,12 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
       ),
       child: Row(
         children: [
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: theme.colorScheme.primaryContainer,
-              shape: BoxShape.circle,
-            ),
-            child: Icon(
-              _getTypeIcon(item.type),
-              color: theme.colorScheme.onPrimaryContainer,
-              size: 24,
-            ),
+          VaultItemIcon(
+            item: item,
+            size: 44,
+            circular: true,
+            fallbackIcon: _getTypeIcon(item.type),
+            fallbackColor: theme.colorScheme.primary,
           ),
           const SizedBox(width: 14),
           Expanded(
@@ -376,11 +388,15 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
     }
 
     if (item.password.isNotEmpty) {
+      final isSecret = item.type == VaultItemType.secret;
+      final label = isSecret
+          ? l10n.tr('Gizli Değer', 'Secret')
+          : l10n.tr('Şifre', 'Password');
       chips.add(
         ActionChip(
           avatar: const Icon(Icons.key_outlined, size: 16),
-          label: Text(l10n.tr('Şifre', 'Password')),
-          onPressed: () => _copySecure(item.password, l10n.tr('Şifre', 'Password')),
+          label: Text(label),
+          onPressed: () => _copySecure(item.password, label),
         ),
       );
     }
@@ -574,6 +590,46 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
           },
         ),
       ),
+    );
+  }
+
+  Widget _buildSecretSection(ThemeData theme, AppLocalizations l10n, VaultItem item) {
+    SettingsProvider? settings;
+    try {
+      settings = context.watch<SettingsProvider>();
+    } catch (_) {}
+    final isMasked = settings?.secretValueObscured ?? _fallbackSecretMasked;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (item.secretType.trim().isNotEmpty)
+          _buildFieldRow(
+            context: context,
+            label: l10n.tr('Tür', 'Type'),
+            value: SecretTypeDetector.displayLabel(item.secretType, l10n),
+          ),
+        if (item.password.isNotEmpty)
+          _buildFieldRow(
+            context: context,
+            label: l10n.tr('Gizli Değer', 'Secret Value'),
+            value: item.password,
+            isSensitive: true,
+            isMasked: isMasked,
+            onToggleMask: () {
+              final next = !isMasked;
+              if (settings != null) {
+                settings.setSecretValueObscured(next);
+              } else {
+                setState(() => _fallbackSecretMasked = next);
+              }
+            },
+            onCopy: () => _copySecure(
+              item.password,
+              l10n.tr('Gizli anahtar', 'Secret'),
+            ),
+          ),
+      ],
     );
   }
 

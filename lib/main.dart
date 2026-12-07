@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'constants.dart';
 import 'l10n/app_localizations.dart';
 import 'providers/auth_provider.dart';
@@ -26,7 +29,37 @@ final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const MultiPadApp(showSplash: true));
+  if (!kIsWeb && Platform.isMacOS) {
+    try {
+      await FilePicker.skipEntitlementsChecks();
+    } catch (e) {
+      debugPrint('FilePicker.skipEntitlementsChecks notice: $e');
+    }
+  }
+
+  bool isReturningUser = false;
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final salt = prefs.getString(AppConstants.keyMasterSalt);
+    isReturningUser = salt != null && salt.isNotEmpty;
+  } catch (e) {
+    debugPrint('Startup returning-user check notice: $e');
+  }
+
+  runApp(MultiPadApp(showSplash: !isReturningUser));
+}
+
+class _VaultRootGate extends StatelessWidget {
+  const _VaultRootGate();
+
+  @override
+  Widget build(BuildContext context) {
+    return Consumer<AuthProvider>(
+      builder: (context, auth, _) {
+        return auth.isUnlocked ? const HomeScreen() : const AuthScreen();
+      },
+    );
+  }
 }
 
 @visibleForTesting
@@ -371,22 +404,39 @@ class _MultiPadAppState extends State<MultiPadApp> {
                 isUnlocked: auth.isUnlocked,
                 masterKey: auth.masterKey,
                 isDuressMode: auth.isDuressMode,
-              )..setAutofillEnabledSetting(settings.autofillEnabled);
+              )
+                ..setAutofillEnabledSetting(settings.autofillEnabled)
+                ..setPowerSavingMode(settings.powerSavingMode)
+                ..setShowWebsiteIconsSetting(settings.showWebsiteIcons)
+                ..configureDeviceRevocationHooks(
+                  getLocalDeviceId: auth.getOrCreateLocalDeviceId,
+                  onCheckDeviceRevocation: auth.checkCurrentDeviceRevocation,
+                  onCurrentDeviceRevoked: auth.handleRemoteDeviceRevocation,
+                );
             },
             update: (_, auth, settings, previous) {
               final vault = previous ?? VaultProvider();
-              vault.setAutofillEnabledSetting(settings.autofillEnabled);
+              vault
+                ..setAutofillEnabledSetting(settings.autofillEnabled)
+                ..setPowerSavingMode(settings.powerSavingMode)
+                ..setShowWebsiteIconsSetting(settings.showWebsiteIcons)
+                ..configureDeviceRevocationHooks(
+                  getLocalDeviceId: auth.getOrCreateLocalDeviceId,
+                  onCheckDeviceRevocation: auth.checkCurrentDeviceRevocation,
+                  onCurrentDeviceRevoked: auth.handleRemoteDeviceRevocation,
+                );
               vault.syncAuthState(
                 isUnlocked: auth.isUnlocked,
                 masterKey: auth.masterKey,
                 isDuressMode: auth.isDuressMode,
+                deferNotify: true,
               );
               return vault;
             },
           ),
       ],
-      child: Consumer2<AuthProvider, SettingsProvider>(
-        builder: (context, auth, settings, _) {
+      child: Consumer<SettingsProvider>(
+        builder: (context, settings, _) {
           return MaterialApp(
             navigatorKey: rootNavigatorKey,
             navigatorObservers: [_navigatorObserver],
@@ -413,6 +463,8 @@ class _MultiPadAppState extends State<MultiPadApp> {
               return MediaQuery(
                 data: media.copyWith(
                   textScaler: TextScaler.linear(settings.fontScale),
+                  disableAnimations:
+                      settings.powerSavingMode ? true : media.disableAnimations,
                 ),
                 child: VaultLifecycleShell(
                   splashObserver: _navigatorObserver,
@@ -434,14 +486,10 @@ class _MultiPadAppState extends State<MultiPadApp> {
             },
             home: widget.home ??
                 (widget.showSplash
-                    ? SplashScreen(
-                        nextScreen: auth.isUnlocked
-                            ? const HomeScreen()
-                            : const AuthScreen(),
+                    ? const SplashScreen(
+                        nextScreen: _VaultRootGate(),
                       )
-                    : (auth.isUnlocked
-                        ? const HomeScreen()
-                        : const AuthScreen())),
+                    : const _VaultRootGate()),
           );
         },
       ),
@@ -483,6 +531,7 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
   bool _hasRestoredWindowGeometry = false;
   QuickSearchContext? _pendingQuickSearchContext;
   BrowserBridgeService? _browserBridge;
+  VaultProvider? _attachedVault;
 
   BrowserBridgeService? get browserBridge => _browserBridge;
 
@@ -515,6 +564,7 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
     widget.splashObserver?.onRouteReplaced = _handleRouteReplaced;
     WidgetsBinding.instance.addObserver(this);
     NativeBridgeService.addWindowMaximizedListener(_onWindowMaximizedChanged);
+    NativeBridgeService.addWindowVisibilityListener(_onWindowVisibilityChanged);
     NativeBridgeService.initialize(
       onQuickSearchRequested: () => _handleQuickSearchRequested(),
       onQuickSearchContextRequested: _handleQuickSearchContextRequested,
@@ -570,6 +620,36 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
     context.read<SettingsProvider>().setDesktopWindowMaximized(isMaximized);
   }
 
+  VaultProvider? _tryReadVault() {
+    try {
+      return context.read<VaultProvider>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _onWindowVisibilityChanged(bool isVisible) {
+    if (!mounted) return;
+    final auth = context.read<AuthProvider>();
+    final settings = context.read<SettingsProvider>();
+    final vault = _tryReadVault();
+    vault?.handleAppVisibilityChanged(isVisible);
+    if (isVisible) {
+      TotpTickerService.instance.resume();
+      _resetInactivityTimer();
+      if (auth.isUnlocked) {
+        unawaited(auth.checkCurrentDeviceRevocation());
+      }
+    } else {
+      TotpTickerService.instance.pause();
+      if (settings.lockOnBackground &&
+          auth.isUnlocked &&
+          !auth.isAutoLockSuppressed) {
+        auth.lockVault(reason: 'Pencere gizlendiği için kilitlendi.');
+      }
+    }
+  }
+
   void _handleQuickSearchContextRequested(QuickSearchContext? ctx) {
     _pendingQuickSearchContext = ctx;
   }
@@ -579,6 +659,7 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
     super.didChangeDependencies();
     final auth = context.watch<AuthProvider>();
     final settings = context.watch<SettingsProvider>();
+    _attachedVault = _tryReadVault();
 
     if (settings.isLoaded && !_hasRestoredWindowGeometry) {
       _hasRestoredWindowGeometry = true;
@@ -644,8 +725,7 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
       final isFlutterTest = Platform.environment.containsKey('FLUTTER_TEST');
       if ((!isFlutterTest ||
               VaultLifecycleShell.debugStartupUpdateChecker != null) &&
-          settings.autoCheckUpdates &&
-          settings.shouldRunStartupUpdateCheck()) {
+          settings.shouldCheckUpdateOnLaunch) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
             unawaited(runStartupUpdateCheckIfDue(settings));
@@ -670,17 +750,18 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
   @visibleForTesting
   Future<void> runStartupUpdateCheckIfDue(SettingsProvider settings) async {
     if (_isCheckingStartupUpdate) return;
-    if (!settings.autoCheckUpdates || !settings.shouldRunStartupUpdateCheck()) {
+    if (!settings.shouldCheckUpdateOnLaunch) {
       return;
     }
     _isCheckingStartupUpdate = true;
     try {
-      await settings.recordUpdateCheck();
       final checker = VaultLifecycleShell.debugStartupUpdateChecker;
       final info = checker != null
           ? await checker()
           : await UpdateService.checkForUpdate();
-      if (!mounted || info == null || !info.hasUpdate) return;
+      if (info == null) return;
+      await settings.recordUpdateCheck();
+      if (!mounted || !info.hasUpdate) return;
       final navCtx = rootNavigatorKey.currentContext;
       if (navCtx != null && navCtx.mounted) {
         await UpdateDialog.show(navCtx, info);
@@ -771,7 +852,10 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
     }
     _inactivityTimer?.cancel();
     _metricsDebounceTimer?.cancel();
+    _attachedVault?.cancelPendingRealtimeSuspendTimer();
+    _attachedVault = null;
     NativeBridgeService.removeWindowMaximizedListener(_onWindowMaximizedChanged);
+    NativeBridgeService.removeWindowVisibilityListener(_onWindowVisibilityChanged);
     WidgetsBinding.instance.removeObserver(this);
     _browserBridge?.stop();
     super.dispose();
@@ -897,8 +981,12 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
 
     if (state == AppLifecycleState.resumed) {
       TotpTickerService.instance.resume();
+      _tryReadVault()?.handleAppVisibilityChanged(true);
       auth.notifyAppResumed();
       _resetInactivityTimer();
+      if (auth.isUnlocked) {
+        unawaited(auth.checkCurrentDeviceRevocation());
+      }
       final ctx = rootNavigatorKey.currentContext;
       if (ctx != null) {
         PendingCaptureCoordinator.checkAndShow(ctx);
@@ -906,6 +994,7 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
     } else if (state == AppLifecycleState.paused ||
                state == AppLifecycleState.hidden) {
       TotpTickerService.instance.pause();
+      _tryReadVault()?.handleAppVisibilityChanged(false);
     }
 
     // Only lock on true backgrounding (paused / hidden), NOT inactive (OS prompts/sheets).
