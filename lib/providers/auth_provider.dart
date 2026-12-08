@@ -169,7 +169,7 @@ class AuthProvider with ChangeNotifier {
   /// Registers or refreshes the current device session in `public.user_devices`.
   Future<void> registerCurrentDeviceSession({bool force = false}) async {
     if (_isDisposed || _isDuressMode) return;
-    if (!SupabaseService.isInitialized || SupabaseService.currentUser == null) {
+    if (!_supabaseService.hasActiveSession) {
       return;
     }
     final now = DateTime.now().toUtc();
@@ -205,10 +205,13 @@ class AuthProvider with ChangeNotifier {
   /// Verifies whether this device was remotely revoked from another device.
   /// If revoked, immediately signs out locally and clears keys.
   Future<bool> checkCurrentDeviceRevocation() async {
-    if (_isDisposed || _isDuressMode || _isRevocationSignOutInFlight) {
+    if (_isDisposed || _isDuressMode) {
       return false;
     }
-    if (!SupabaseService.isInitialized || SupabaseService.currentUser == null) {
+    if (_isRevocationSignOutInFlight) {
+      return true;
+    }
+    if (!_supabaseService.hasActiveSession) {
       return false;
     }
     try {
@@ -249,6 +252,12 @@ class AuthProvider with ChangeNotifier {
   Future<({List<ConnectedDevice> devices, bool tableUnavailable})>
       fetchConnectedDevices() async {
     final currentId = await getOrCreateLocalDeviceId();
+    // Always verify revocation BEFORE heartbeating/registering so a remotely
+    // revoked device never refreshes or attempts to resurrect its row.
+    final wasRevoked = await checkCurrentDeviceRevocation();
+    if (wasRevoked || _isDisposed || !isUnlocked) {
+      return (devices: const <ConnectedDevice>[], tableUnavailable: false);
+    }
     // Ensure current device appears even on first visit to Connected Devices screen
     await registerCurrentDeviceSession(force: false);
     final rows = await _supabaseService.fetchConnectedDevices();
@@ -312,6 +321,19 @@ class AuthProvider with ChangeNotifier {
 
   static const String _keyMfaIntegrityDeviceKey = 'multipad_mfa_integrity_device_key_v1';
 
+  /// Writes a value into secure storage after best-effort deleting any prior
+  /// entry so macOS Legacy Keychain creates a fresh item (`SecItemAdd`) under
+  /// the current binary's ACL instead of failing on stale `SecItemUpdate` ACLs.
+  Future<void> _writeSecureFresh({
+    required String key,
+    required String value,
+  }) async {
+    try {
+      await _secureStorage.delete(key: key);
+    } catch (_) {}
+    await _secureStorage.write(key: key, value: value);
+  }
+
   /// Retrieves or generates a 256-bit persistent cryptographically random device key
   /// in FlutterSecureStorage used for signing and verifying 2FA integrity timestamps.
   Future<List<int>> _getOrCreateMfaIntegrityKey() async {
@@ -325,7 +347,7 @@ class AuthProvider with ChangeNotifier {
 
     final newKey = _cryptoService.generateRandomBytes(32);
     try {
-      await _secureStorage.write(
+      await _writeSecureFresh(
         key: _keyMfaIntegrityDeviceKey,
         value: base64Encode(newKey),
       );
@@ -344,15 +366,20 @@ class AuthProvider with ChangeNotifier {
       hmac.convert(utf8.encode('$iso:${_currentUserEmail ?? ""}')).bytes,
     );
 
-    await _secureStorage.write(
-      key: AppConstants.keyTwoFactorLastVerifiedIso,
-      value: iso,
-    );
-    await _secureStorage.write(
-      key: 'multipad_2fa_hmac_signature_v1',
-      value: signature,
-    );
-    _isTwoFactorSignatureValid = true;
+    try {
+      await _writeSecureFresh(
+        key: AppConstants.keyTwoFactorLastVerifiedIso,
+        value: iso,
+      );
+      await _writeSecureFresh(
+        key: 'multipad_2fa_hmac_signature_v1',
+        value: signature,
+      );
+      _isTwoFactorSignatureValid = true;
+    } catch (e) {
+      debugPrint('saveTwoFactorVerification secure storage error: $e');
+      _isTwoFactorSignatureValid = false;
+    }
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(AppConstants.keyTwoFactorLastVerifiedIso, iso);
@@ -360,41 +387,51 @@ class AuthProvider with ChangeNotifier {
   }
 
   /// Verifies integrity of the 2FA verification timestamp using the HMAC-SHA256 signature.
+  /// Fails closed without crashing startup or unlock if Keychain/Keystore read throws.
   Future<bool> verifyTwoFactorTimestampIntegrity() async {
-    final secureIso = await _secureStorage.read(key: AppConstants.keyTwoFactorLastVerifiedIso);
-    final storedSignature = await _secureStorage.read(key: 'multipad_2fa_hmac_signature_v1');
+    try {
+      final secureIso =
+          await _secureStorage.read(key: AppConstants.keyTwoFactorLastVerifiedIso);
+      final storedSignature =
+          await _secureStorage.read(key: 'multipad_2fa_hmac_signature_v1');
 
-    if (secureIso == null || storedSignature == null) {
-      if (_twoFactorLastVerified != null) {
+      if (secureIso == null || storedSignature == null) {
+        if (_twoFactorLastVerified != null) {
+          _isTwoFactorSignatureValid = false;
+          _twoFactorLastVerified = null;
+          return false;
+        }
+        _isTwoFactorSignatureValid = true;
+        return true;
+      }
+
+      if (_twoFactorLastVerified != null &&
+          secureIso != _twoFactorLastVerified!.toIso8601String()) {
         _isTwoFactorSignatureValid = false;
         _twoFactorLastVerified = null;
         return false;
       }
-      _isTwoFactorSignatureValid = true;
-      return true;
-    }
 
-    if (_twoFactorLastVerified != null &&
-        secureIso != _twoFactorLastVerified!.toIso8601String()) {
+      final hmacKey = await _getOrCreateMfaIntegrityKey();
+      final hmac = crypto_pkg.Hmac(crypto_pkg.sha256, hmacKey);
+      final expectedSignature = base64Encode(
+        hmac.convert(utf8.encode('$secureIso:${_currentUserEmail ?? ""}')).bytes,
+      );
+
+      _isTwoFactorSignatureValid = CryptoService.constantTimeStringEquals(
+        storedSignature,
+        expectedSignature,
+      );
+      if (!_isTwoFactorSignatureValid) {
+        _twoFactorLastVerified = null;
+      }
+      return _isTwoFactorSignatureValid;
+    } catch (e) {
+      debugPrint('verifyTwoFactorTimestampIntegrity storage error: $e');
       _isTwoFactorSignatureValid = false;
       _twoFactorLastVerified = null;
       return false;
     }
-
-    final hmacKey = await _getOrCreateMfaIntegrityKey();
-    final hmac = crypto_pkg.Hmac(crypto_pkg.sha256, hmacKey);
-    final expectedSignature = base64Encode(
-      hmac.convert(utf8.encode('$secureIso:${_currentUserEmail ?? ""}')).bytes,
-    );
-
-    _isTwoFactorSignatureValid = CryptoService.constantTimeStringEquals(
-      storedSignature,
-      expectedSignature,
-    );
-    if (!_isTwoFactorSignatureValid) {
-      _twoFactorLastVerified = null;
-    }
-    return _isTwoFactorSignatureValid;
   }
 
   @visibleForTesting
@@ -1044,7 +1081,10 @@ class AuthProvider with ChangeNotifier {
         SecurityEventType.unlockSuccess,
         '2FA TOTP doğrulaması ile kasa açıldı.',
       );
-      unawaited(registerCurrentDeviceSession(force: true));
+      unawaited(
+        registerCurrentDeviceSession(force: true)
+            .then((_) => checkCurrentDeviceRevocation()),
+      );
       notifyListeners();
       return true;
     } catch (e) {
@@ -1173,7 +1213,7 @@ class AuthProvider with ChangeNotifier {
           wrappingKey,
         );
         final wrappedJson = jsonEncode(wrapped);
-        await _secureStorage.write(
+        await _writeSecureFresh(
           key: AppConstants.keyQuickPinWrappedMasterKey,
           value: wrappedJson,
         );
@@ -1195,7 +1235,11 @@ class AuthProvider with ChangeNotifier {
   }
 
   Future<void> disableQuickPin() async {
-    await _secureStorage.delete(key: AppConstants.keyQuickPinWrappedMasterKey);
+    try {
+      await _secureStorage.delete(key: AppConstants.keyQuickPinWrappedMasterKey);
+    } catch (e) {
+      debugPrint('disableQuickPin secure storage delete error: $e');
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(AppConstants.keyQuickPinEnabled, false);
     await prefs.remove(AppConstants.keyQuickPinSalt);
@@ -1212,9 +1256,15 @@ class AuthProvider with ChangeNotifier {
 
     final prefs = await SharedPreferences.getInstance();
     final saltB64 = prefs.getString(AppConstants.keyQuickPinSalt);
-    final wrappedJson = await _secureStorage.read(
-      key: AppConstants.keyQuickPinWrappedMasterKey,
-    );
+    String? wrappedJson;
+    try {
+      wrappedJson = await _secureStorage.read(
+        key: AppConstants.keyQuickPinWrappedMasterKey,
+      );
+    } catch (e) {
+      debugPrint('unlockWithQuickPin secure storage read error: $e');
+      wrappedJson = null;
+    }
     if (!_isQuickPinEnabled ||
         saltB64 == null ||
         wrappedJson == null ||
@@ -1821,30 +1871,37 @@ class AuthProvider with ChangeNotifier {
   }
 
   Future<bool> toggleBiometrics(bool enable) async {
+    _errorMessage = null;
     if (_isDuressMode) {
       _errorMessage = 'Bu işlem mevcut modda kullanılamaz.';
       notifyListeners();
       return false;
     }
-    if (enable) {
-      if (_masterKey == null) return false;
-      final authenticated = await runWithoutAutoLock(
-        () => _biometricService.authenticate(
-          reason: 'Biyometrik kilit açmayı aktifleştirmek için onaylayın',
-        ),
-      );
-      if (authenticated) {
-        await _biometricService.enableBiometrics(_masterKey!);
-        _isBiometricEnabled = true;
+    try {
+      if (enable) {
+        if (_masterKey == null) return false;
+        final authenticated = await runWithoutAutoLock(
+          () => _biometricService.authenticate(
+            reason: 'Biyometrik kilit açmayı aktifleştirmek için onaylayın',
+          ),
+        );
+        if (authenticated) {
+          await _biometricService.enableBiometrics(_masterKey!);
+          _isBiometricEnabled = true;
+          notifyListeners();
+          return true;
+        }
+        return false;
+      } else {
+        await _biometricService.disableBiometrics();
+        _isBiometricEnabled = false;
         notifyListeners();
         return true;
       }
-      return false;
-    } else {
-      await _biometricService.disableBiometrics();
-      _isBiometricEnabled = false;
+    } catch (e) {
+      _errorMessage = 'Biyometrik kilit ayarlanamadı: $e';
       notifyListeners();
-      return true;
+      return false;
     }
   }
 
@@ -1861,7 +1918,6 @@ class AuthProvider with ChangeNotifier {
     _masterKey = null;
     _isDuressMode = false;
     _lastDeviceRegisterAt = null;
-    BrandIconService.instance.clearMemoryCache();
     _status = VaultLockStatus.lockedWithPass;
     _securityLogService.logEvent(SecurityEventType.vaultLocked, reason);
 
@@ -1897,9 +1953,21 @@ class AuthProvider with ChangeNotifier {
     await disableQuickPin();
     await disableDuressPassword();
     _isBiometricEnabled = false;
-    await _supabaseService.signOut();
-    await OfflineStorageService.clearLocal();
-    await NativeBridgeService.clearAutofillIndex();
+    try {
+      await _supabaseService.signOut();
+    } catch (e) {
+      debugPrint('logout signOut notice: $e');
+    }
+    try {
+      await OfflineStorageService.clearLocal();
+    } catch (e) {
+      debugPrint('logout clearLocal notice: $e');
+    }
+    try {
+      await NativeBridgeService.clearAutofillIndex();
+    } catch (e) {
+      debugPrint('logout clearAutofillIndex notice: $e');
+    }
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(AppConstants.keyMasterSalt);

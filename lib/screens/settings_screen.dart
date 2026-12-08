@@ -1141,7 +1141,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     (value: 60, label: l10n.tr('60 gün', '60 days'), subtitle: null),
                     (value: 90, label: l10n.tr('90 gün', '90 days'), subtitle: null),
                   ],
-                  onSelected: settings.setTwoFactorRepromptDays,
+                  onSelected: (days) async {
+                    await settings.setTwoFactorRepromptDays(days);
+                    await auth.refreshSecurityState();
+                  },
                 ),
               ),
 

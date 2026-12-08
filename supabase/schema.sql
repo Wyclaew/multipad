@@ -221,7 +221,12 @@ begin
         app_version = excluded.app_version,
         is_revoked = false,
         revoked_at = null,
-        last_seen_at = timezone('utc'::text, now());
+        last_seen_at = timezone('utc'::text, now())
+    where not public.user_devices.is_revoked
+       or (
+         excluded.session_id is not null
+         and public.user_devices.session_id is distinct from excluded.session_id
+       );
 end;
 $$;
 

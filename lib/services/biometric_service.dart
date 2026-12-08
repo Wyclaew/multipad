@@ -27,24 +27,32 @@ class BiometricRetrieveResult {
 }
 
 class BiometricService {
-  final LocalAuthentication _localAuth = LocalAuthentication();
+  final LocalAuthentication _localAuth;
   BiometricRetrieveStatus? _lastRetrieveStatus;
 
   /// Outcome of the most recent [retrieveBiometricMasterKey] call on this instance.
   BiometricRetrieveStatus? get lastRetrieveStatus => _lastRetrieveStatus;
 
-  final FlutterSecureStorage _secureStorage = const FlutterSecureStorage(
-    mOptions: MacOsOptions(
-      accessibility: KeychainAccessibility.unlocked_this_device,
-      useDataProtectionKeyChain: false, // Prevents -34018 errSecMissingEntitlement on ad-hoc/DMG macOS builds
-    ),
-    aOptions: AndroidOptions(
-      encryptedSharedPreferences: true,
-    ),
-    wOptions: WindowsOptions(
-      useBackwardCompatibility: true,
-    ),
-  );
+  final FlutterSecureStorage _secureStorage;
+
+  BiometricService({
+    LocalAuthentication? localAuth,
+    FlutterSecureStorage? secureStorage,
+  })  : _localAuth = localAuth ?? LocalAuthentication(),
+        _secureStorage = secureStorage ??
+            const FlutterSecureStorage(
+              mOptions: MacOsOptions(
+                accessibility: KeychainAccessibility.unlocked_this_device,
+                useDataProtectionKeyChain:
+                    false, // Prevents -34018 errSecMissingEntitlement on ad-hoc/DMG macOS builds
+              ),
+              aOptions: AndroidOptions(
+                encryptedSharedPreferences: true,
+              ),
+              wOptions: WindowsOptions(
+                useBackwardCompatibility: true,
+              ),
+            );
 
   /// Check whether device hardware supports biometrics (Fingerprint / Touch ID / Face ID)
   Future<bool> canCheckBiometrics() async {
@@ -94,18 +102,41 @@ class BiometricService {
     }
   }
 
-  /// Save Master Key into Hardware Enclave / Keychain / Keystore
+  /// Save Master Key into Hardware Enclave / Keychain / Keystore.
+  /// Deletes any prior entries first so macOS Legacy Keychain creates fresh
+  /// items under the current binary's ACL (via `SecItemAdd`) instead of
+  /// calling `SecItemUpdate` against a stale ad-hoc ACL.
   Future<void> enableBiometrics(List<int> masterKey) async {
     final String keyBase64 = base64Encode(masterKey);
-    await _secureStorage.write(key: AppConstants.keyBiometricMasterKey, value: keyBase64);
-    await _secureStorage.write(key: AppConstants.keyBiometricEnabled, value: 'true');
+    try {
+      await _secureStorage.delete(key: AppConstants.keyBiometricMasterKey);
+    } catch (_) {}
+    try {
+      await _secureStorage.delete(key: AppConstants.keyBiometricEnabled);
+    } catch (_) {}
+    await _secureStorage.write(
+      key: AppConstants.keyBiometricMasterKey,
+      value: keyBase64,
+    );
+    await _secureStorage.write(
+      key: AppConstants.keyBiometricEnabled,
+      value: 'true',
+    );
   }
 
   /// Disable biometric unlock and purge key from secure storage
   Future<void> disableBiometrics() async {
     try {
       await _secureStorage.delete(key: AppConstants.keyBiometricMasterKey);
-      await _secureStorage.write(key: AppConstants.keyBiometricEnabled, value: 'false');
+    } catch (e) {
+      debugPrint('SecureStorage delete master key error: $e');
+    }
+    try {
+      await _secureStorage.delete(key: AppConstants.keyBiometricEnabled);
+      await _secureStorage.write(
+        key: AppConstants.keyBiometricEnabled,
+        value: 'false',
+      );
     } catch (e) {
       debugPrint('SecureStorage disableBiometrics error: $e');
     }

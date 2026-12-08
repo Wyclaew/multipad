@@ -77,18 +77,34 @@ class SecurityLogService {
             );
 
   Future<Uint8List> _getOrCreateDeviceLogKey() async {
-    String? existing =
-        await _secureStorage.read(key: AppConstants.keySecurityLogKey);
-    if (existing == null || existing.isEmpty) {
-      final rawKey = _crypto.generateRandomBytes(32);
-      existing = base64Encode(rawKey);
+    String? existing;
+    try {
+      existing = await _secureStorage.read(key: AppConstants.keySecurityLogKey);
+    } catch (_) {
+      // On macOS ad-hoc updates, a stale Keychain ACL can make read() throw
+      // errSecAuthFailed (-25293). Fall through to delete + recreate cleanly.
+      existing = null;
+    }
+    if (existing != null && existing.isNotEmpty) {
+      try {
+        final decoded = base64Decode(existing);
+        if (decoded.length >= 32) {
+          return Uint8List.fromList(decoded);
+        }
+      } catch (_) {}
+    }
+    final rawKey = _crypto.generateRandomBytes(32);
+    final encoded = base64Encode(rawKey);
+    try {
+      await _secureStorage.delete(key: AppConstants.keySecurityLogKey);
+    } catch (_) {}
+    try {
       await _secureStorage.write(
         key: AppConstants.keySecurityLogKey,
-        value: existing,
+        value: encoded,
       );
-      return rawKey;
-    }
-    return Uint8List.fromList(base64Decode(existing));
+    } catch (_) {}
+    return rawKey;
   }
 
   /// Appends an encrypted security event to SQLite `security_logs` (retains latest 200 events).
@@ -163,6 +179,8 @@ class SecurityLogService {
         }
       }
       return entries;
+    } catch (_) {
+      return [];
     } finally {
       CryptoService.wipe(key);
     }

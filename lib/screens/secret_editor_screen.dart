@@ -550,12 +550,18 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
                     keyboardType: TextInputType.multiline,
                     contextMenuBuilder: (ctx, editableTextState) {
                       final items = editableTextState.contextMenuButtonItems;
+                      // Strict allowlist when masked: strips copy, cut, share,
+                      // lookUp, searchWeb, and Android PROCESS_TEXT (custom)
+                      // actions so plaintext secrets cannot be exfiltrated.
+                      const allowedWhenMasked = <ContextMenuButtonType>{
+                        ContextMenuButtonType.paste,
+                        ContextMenuButtonType.selectAll,
+                        ContextMenuButtonType.delete,
+                      };
                       final filtered = _obscureSecret
                           ? items
                               .where(
-                                (item) =>
-                                    item.type != ContextMenuButtonType.copy &&
-                                    item.type != ContextMenuButtonType.cut,
+                                (item) => allowedWhenMasked.contains(item.type),
                               )
                               .toList()
                           : items;

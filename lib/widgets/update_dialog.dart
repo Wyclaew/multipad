@@ -43,12 +43,15 @@ class UpdateDialog extends StatefulWidget {
 
 class _UpdateDialogState extends State<UpdateDialog> {
   bool _downloading = false;
+  bool _installing = false;
   double _progress = 0.0;
   String? _statusMessage;
   String? _errorMessage;
   bool _isReadyToInstall = false;
   bool _permissionRequired = false;
   final ScrollController _scrollController = ScrollController();
+
+  bool get _isBusy => _downloading || _installing;
 
   @override
   void dispose() {
@@ -78,6 +81,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
   }
 
   Future<void> _startDownload() async {
+    if (_isBusy) return;
     final asset = widget.info.platformAsset;
     if (asset == null) return;
 
@@ -151,10 +155,12 @@ class _UpdateDialogState extends State<UpdateDialog> {
   }
 
   Future<void> _triggerInstall() async {
+    if (_isBusy) return;
     final asset = widget.info.platformAsset;
     if (asset == null) return;
 
     setState(() {
+      _installing = true;
       _errorMessage = null;
       _permissionRequired = false;
       _statusMessage = context.l10n.tr(
@@ -170,6 +176,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
           return executor(
             asset,
             installImmediately: true,
+            onProgress: (p) {
+              if (mounted) setState(() => _progress = p);
+            },
             onStatus: (s) {
               if (mounted) setState(() => _statusMessage = s);
             },
@@ -179,6 +188,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
           asset,
           inPlace: true,
           installImmediately: true,
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p);
+          },
           onStatus: (s) {
             if (mounted) setState(() => _statusMessage = s);
           },
@@ -192,6 +204,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
 
       if (!mounted) return;
       setState(() {
+        _installing = false;
         _statusMessage = resultMsg;
       });
     } catch (e) {
@@ -200,6 +213,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
       final isPerm = errStr.contains('PERMISSION_REQUIRED') ||
           (e is PlatformException && e.code == 'PERMISSION_REQUIRED');
       setState(() {
+        _installing = false;
         _errorMessage = errStr;
         _permissionRequired = isPerm;
       });
@@ -514,7 +528,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
                               ),
                             ),
                             FilledButton(
-                              onPressed: _triggerInstall,
+                              onPressed: _isBusy ? null : _triggerInstall,
                               child: Text(
                                 l10n.tr('Tekrar Dene', 'Retry'),
                               ),
@@ -540,7 +554,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: _downloading ? null : () => Navigator.of(context).pop(),
+          onPressed: _isBusy ? null : () => Navigator.of(context).pop(),
           child: Text(l10n.close),
         ),
         TextButton.icon(
@@ -554,10 +568,10 @@ class _UpdateDialogState extends State<UpdateDialog> {
         ),
         if (asset != null)
           FilledButton.icon(
-            onPressed: _downloading
+            onPressed: _isBusy
                 ? null
                 : (_isReadyToInstall ? _triggerInstall : _startDownload),
-            icon: _downloading
+            icon: _isBusy
                 ? const SizedBox(
                     width: 15,
                     height: 15,
@@ -577,14 +591,16 @@ class _UpdateDialogState extends State<UpdateDialog> {
             label: Text(
               _downloading
                   ? l10n.tr('İndiriliyor...', 'Downloading...')
-                  : (_isReadyToInstall
-                      ? (Platform.isAndroid
-                          ? l10n.tr('Yükle', 'Install')
-                          : l10n.tr(
-                              'Yükle ve Yeniden Başlat',
-                              'Install & Relaunch',
-                            ))
-                      : l10n.tr('İndir & Hazırla', 'Download & Prepare')),
+                  : _installing
+                      ? l10n.tr('Kuruluyor...', 'Installing...')
+                      : (_isReadyToInstall
+                          ? (Platform.isAndroid
+                              ? l10n.tr('Yükle', 'Install')
+                              : l10n.tr(
+                                  'Yükle ve Yeniden Başlat',
+                                  'Install & Relaunch',
+                                ))
+                          : l10n.tr('İndir & Hazırla', 'Download & Prepare')),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),

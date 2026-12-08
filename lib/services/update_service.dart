@@ -40,37 +40,70 @@ class UpdateInfo {
     required this.assets,
   });
 
+  static bool _isExtensionAsset(ReleaseAsset a) {
+    final lower = a.name.toLowerCase();
+    return lower.contains('extension') || lower.endsWith('.xpi');
+  }
+
+  ReleaseAsset? _firstMatch(bool Function(ReleaseAsset a) predicate) {
+    for (final a in assets) {
+      if (predicate(a)) return a;
+    }
+    return null;
+  }
+
+  /// Resolves the best release asset for [targetPlatform] (`android`, `macos`, `windows`, `linux`).
+  @visibleForTesting
+  ReleaseAsset? selectPlatformAsset({required String targetPlatform}) {
+    if (assets.isEmpty) return null;
+    final platform = targetPlatform.toLowerCase();
+    if (platform == 'android') {
+      return _firstMatch((a) => a.name.toLowerCase().endsWith('.apk')) ??
+          _firstMatch((a) => !_isExtensionAsset(a)) ??
+          assets.first;
+    } else if (platform == 'macos') {
+      return _firstMatch((a) => a.name.toLowerCase().endsWith('.dmg')) ??
+          _firstMatch((a) {
+            final lower = a.name.toLowerCase();
+            return !_isExtensionAsset(a) &&
+                lower.contains('mac') &&
+                lower.endsWith('.zip');
+          }) ??
+          _firstMatch((a) {
+            final lower = a.name.toLowerCase();
+            return !_isExtensionAsset(a) &&
+                lower.endsWith('.zip') &&
+                !lower.contains('win') &&
+                !lower.contains('linux');
+          }) ??
+          _firstMatch((a) => !_isExtensionAsset(a)) ??
+          assets.first;
+    } else if (platform == 'windows') {
+      return _firstMatch((a) => a.name.toLowerCase().endsWith('-setup.exe')) ??
+          _firstMatch((a) => a.name.toLowerCase().endsWith('.exe')) ??
+          _firstMatch((a) {
+            final lower = a.name.toLowerCase();
+            return !_isExtensionAsset(a) &&
+                lower.contains('win') &&
+                lower.endsWith('.zip');
+          }) ??
+          _firstMatch((a) {
+            final lower = a.name.toLowerCase();
+            return !_isExtensionAsset(a) &&
+                lower.endsWith('.zip') &&
+                !lower.contains('mac') &&
+                !lower.contains('linux');
+          }) ??
+          _firstMatch((a) => !_isExtensionAsset(a)) ??
+          assets.first;
+    }
+    return _firstMatch((a) => !_isExtensionAsset(a)) ?? assets.first;
+  }
+
   /// Helper to get the platform-specific download asset
   ReleaseAsset? get platformAsset {
     if (kIsWeb || assets.isEmpty) return null;
-    if (Platform.isAndroid) {
-      return assets.firstWhere(
-        (a) => a.name.toLowerCase().endsWith('.apk'),
-        orElse: () => assets.first,
-      );
-    } else if (Platform.isMacOS) {
-      return assets.firstWhere(
-        (a) => a.name.toLowerCase().endsWith('.dmg'),
-        orElse: () => assets.firstWhere(
-          (a) =>
-              (a.name.toLowerCase().contains('mac') &&
-                  a.name.toLowerCase().endsWith('.zip')) ||
-              a.name.toLowerCase().endsWith('.zip'),
-          orElse: () => assets.first,
-        ),
-      );
-    } else if (Platform.isWindows) {
-      return assets.firstWhere(
-        (a) =>
-            a.name.toLowerCase().endsWith('-setup.exe') ||
-            a.name.toLowerCase().endsWith('.exe'),
-        orElse: () => assets.firstWhere(
-          (a) => a.name.toLowerCase().endsWith('.zip'),
-          orElse: () => assets.first,
-        ),
-      );
-    }
-    return assets.first;
+    return selectPlatformAsset(targetPlatform: Platform.operatingSystem);
   }
 }
 

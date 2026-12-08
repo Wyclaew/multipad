@@ -138,6 +138,9 @@ class _VaultItemIconState extends State<VaultItemIcon> {
         oldWidget.item.title != widget.item.title ||
         oldWidget.item.totpSecret != widget.item.totpSecret ||
         oldWidget.item.type != widget.item.type ||
+        oldWidget.item.bankName != widget.item.bankName ||
+        oldWidget.item.productName != widget.item.productName ||
+        oldWidget.item.serverHost != widget.item.serverHost ||
         oldWidget.totpIssuerOverride != widget.totpIssuerOverride) {
       final settings = _tryReadSettings(context);
       _syncDomainAndLoad(

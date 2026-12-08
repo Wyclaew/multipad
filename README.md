@@ -1,7 +1,7 @@
 # MultiPad 🔐
 ### Zero-Knowledge, Cross-Platform Password Manager & Encrypted Vault
 
-[![Version](https://img.shields.io/badge/version-1.5.0-blue.svg?style=flat-square)](https://github.com/Wyclaew/multipad/releases/tag/v1.5.0)
+[![Version](https://img.shields.io/badge/version-1.6.0-blue.svg?style=flat-square)](https://github.com/Wyclaew/multipad/releases/tag/v1.6.0)
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg?style=flat-square)](https://github.com/Wyclaew/multipad)
 [![E2E Test Suite](https://img.shields.io/badge/e2e%20tests-259%2F259%20passing-success.svg?style=flat-square)](test_e2e/)
 [![Security](https://img.shields.io/badge/cryptography-Argon2id%20%7C%20AES--256--GCM-blue.svg?style=flat-square)](#-cryptographic-architecture--security-model)
@@ -17,7 +17,7 @@ Your master password and unencrypted credentials **never leave your device**. Al
 
 ## 📑 Table of Contents
 
-- [v1.5.0 Release Highlights](#-v150-release-highlights)
+- [v1.6.0 Release Highlights](#-v160-release-highlights)
 - [Key Highlights](#-key-highlights)
 - [System Architecture](#-system-architecture)
 - [Cryptographic Architecture & Security Model](#-cryptographic-architecture--security-model)
@@ -42,7 +42,29 @@ Your master password and unencrypted credentials **never leave your device**. Al
 
 ---
 
-## 🚀 v1.5.0 Release Highlights
+## 🚀 v1.6.0 Release Highlights
+
+MultiPad **v1.6.0** focuses on instant startup & Touch ID reliability, macOS/Android power efficiency, Bitwarden-style brand icons, connected device revocation, and comprehensive desktop/mobile UI simplification:
+
+1. **Instant Biometric Startup & Hardened macOS Keychain / TCC Infrastructure**:
+   - Biometric prompt triggers immediately on cold start without waiting for cloud initialization (`_isInitialLocalStateLoaded` fast path).
+   - Fixed macOS Touch ID unlock failures and stale ad-hoc Keychain ACL issues with fail-closed Keychain error guards, delete-before-write refreshes, and automatic migration of local SQLite/offline stores into Application Support (eliminating repeated macOS TCC file-access prompts).
+   - Closing the macOS window hides the app cleanly from the Dock (`NSApp.setActivationPolicy(.accessory)`) while keeping the tray menu active; fixed macOS `FilePicker` attachment selection and automated in-place DMG/APK/Setup updates.
+   - CI release pipeline supports optional Apple Developer ID code signing & notarization when signing secrets are configured.
+
+2. **Collapsible & Resizable Sidebar, Brand Icons & Connected Devices**:
+   - Drag-resizable and collapsible desktop category sidebar with persisted width and collapsed state.
+   - Bitwarden-style automatic website brand icons (`BrandIconService` + `VaultItemIcon`) with local disk caching and privacy toggle.
+   - Connected Devices screen (`ConnectedDevicesScreen`) supporting per-device session revocation (`revoke_user_session` SECURITY DEFINER RPC) as well as sign-out-all-other-devices.
+   - Power Saving Mode & lifecycle-aware background battery optimization across macOS and Android.
+
+3. **Global UI Simplification & Ergonomic Editors**:
+   - Streamlined labels and editors across logins, cards, Wi-Fi, software licenses, attachments, custom fields, settings, password generator (with settings persistence), and security audit.
+   - Relocated optional editor actions (2FA, Passkey, password rotation reminder) to AppBar toggles; hid folder selector when no custom folders exist.
+   - Newline-safe masked Secret Editor with persisted visibility preference, one-time automatic secret type detection (API key / SSH key / recovery phrase / token), and strict copy/cut/share/lookup/PROCESS_TEXT exfiltration guards while masked.
+   - Dedicated Help & FAQ screen (`HelpFaqScreen`) consolidating 2FA migration guides (Google Authenticator, Microsoft Authenticator, Duo) and troubleshooting, 1x per-launch update check with formatted Markdown `UpdateDialog`, and `WycDev` 7-tap vector cat Easter Egg.
+
+### Previous Highlights (v1.5.0)
 
 MultiPad **v1.5.0** delivers storeless 1-step Firefox extension pairing & installation, Android Quick Settings Tile locked-vault unlock + credential & 2FA TOTP auto-injection, zero-knowledge AES-256-GCM encrypted attachment sync & Backup v4, unified platform branding with localized animated splash screen, frameless desktop chrome, Windows Inno Setup installer, and seamless in-place updates:
 
@@ -249,7 +271,7 @@ flutter build macos --release
 
 # Windows Executable & Inno Setup Installer
 flutter build windows --release
-iscc /DAppVersion=1.5.0 windows/installer/multipad_setup.iss
+iscc /DAppVersion=1.6.0 windows/installer/multipad_setup.iss
 
 # Linux Binary
 flutter build linux --release
@@ -302,7 +324,7 @@ flutter test test_e2e/tier4_real_world_scenarios_test.dart
 MultiPad/
 ├── lib/
 │   ├── main.dart                          # Application entry point & lifecycle observer
-│   ├── constants.dart                     # Design tokens (AppThemeConstants) & app version (1.5.0)
+│   ├── constants.dart                     # Design tokens (AppThemeConstants) & app version (1.6.0)
 │   ├── models/
 │   │   ├── vault_item.dart                # Polymorphic vault items & custom fields model
 │   │   ├── vault_folder.dart              # Folder hierarchy model
@@ -347,7 +369,7 @@ MultiPad/
 │           ├── AutofillCryptoStore.kt     # Secure Keystore store for cached autofill entries
 │           └── MultiPadQuickTileService.kt # Android Quick Settings tile service
 ├── extension/
-│   ├── manifest.json                      # Manifest V3 browser extension configuration (v1.5.0)
+│   ├── manifest.json                      # Manifest V3 browser extension configuration (v1.6.0)
 │   ├── background.js                      # Service worker communicating with 127.0.0.1:48292
 │   ├── content.js                         # In-field badge, floating dropdown, reactive injection
 │   └── popup.html / popup.js / popup.css  # 380x520px popup UI & inline password generator

@@ -32,6 +32,9 @@ class SupabaseService {
   static bool get isInitialized => _isInitialized;
   static User? get currentUser => _client?.auth.currentUser;
 
+  /// Instance-level session check (overridable in tests with fake services).
+  bool get hasActiveSession => isInitialized && currentUser != null;
+
   /// Initializes Supabase with either saved configuration, constants, or user-supplied config.
   /// Supports clean dynamic re-initialization (e.g. during cross-device pairing) and serializes
   /// concurrent initialization attempts so startup + background biometric reconnect never race.
