@@ -575,11 +575,13 @@ void main() {
       final activeList = [existing];
       VaultItem? saved;
 
+      var allowOverwrite = false;
       final dedupBridge = BrowserBridgeService(
         isUnlocked: () => true,
         getItems: () => activeList,
         initialToken: 'token-dedup',
         onSaveItem: (item) async => saved = item,
+        onConfirmCredentialUpdate: (_, __) async => allowOverwrite,
       );
       await dedupBridge.start(port: 0);
 
@@ -596,7 +598,21 @@ void main() {
       expect(resSame.statusCode, HttpStatus.created);
       expect(saved, isNull);
 
-      // Changed password -> updates existing item preserving id
+      // Changed password WITHOUT user confirmation -> rejected with 409 Conflict
+      final resUnconfirmed = await http.post(
+        Uri.parse('${dedupBridge.baseUrl}/capture'),
+        headers: {'Authorization': 'Bearer token-dedup'},
+        body: jsonEncode({
+          'url': 'https://example.com/login',
+          'username': 'alice',
+          'password': 'NewPassword456!',
+        }),
+      );
+      expect(resUnconfirmed.statusCode, HttpStatus.conflict);
+      expect(saved, isNull);
+
+      // Changed password WITH explicit user confirmation -> updates existing item preserving id
+      allowOverwrite = true;
       final resUpdated = await http.post(
         Uri.parse('${dedupBridge.baseUrl}/capture'),
         headers: {'Authorization': 'Bearer token-dedup'},

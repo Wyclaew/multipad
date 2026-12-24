@@ -121,7 +121,9 @@ class TrashScreen extends StatelessWidget {
                       child: ListTile(
                         leading: Icon(_iconForType(item.type)),
                         title: Text(
-                          item.title.isEmpty ? 'Başlıksız' : item.title,
+                          item.title.isEmpty
+                              ? l10n.tr('Başlıksız', 'Untitled')
+                              : item.title,
                         ),
                         subtitle: Text(
                           item.type.name.toUpperCase(),
@@ -144,7 +146,48 @@ class TrashScreen extends StatelessWidget {
                                 color: Colors.redAccent,
                               ),
                               tooltip: l10n.tr('Kalıcı Sil', 'Delete Permanently'),
-                              onPressed: () => vault.deleteItem(item.id),
+                              onPressed: () async {
+                                final displayName = item.title.isEmpty
+                                    ? l10n.tr('Başlıksız', 'Untitled')
+                                    : item.title;
+                                final confirm = await showDialog<bool>(
+                                  context: context,
+                                  builder: (dlgCtx) => AlertDialog(
+                                    title: Text(
+                                      l10n.tr(
+                                        'Kalıcı Olarak Sil',
+                                        'Delete Permanently',
+                                      ),
+                                    ),
+                                    content: Text(
+                                      l10n.tr(
+                                        '"$displayName" öğesi kalıcı olarak silinecek ve geri döndürülemeyecek.',
+                                        '"$displayName" will be permanently deleted and cannot be recovered.',
+                                      ),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.pop(dlgCtx, false),
+                                        child: Text(l10n.cancel),
+                                      ),
+                                      FilledButton(
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: Colors.redAccent,
+                                        ),
+                                        onPressed: () =>
+                                            Navigator.pop(dlgCtx, true),
+                                        child: Text(
+                                          l10n.tr('Kalıcı Sil', 'Delete Forever'),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                                if (confirm == true) {
+                                  await vault.deleteItem(item.id);
+                                }
+                              },
                             ),
                           ],
                         ),

@@ -3,6 +3,8 @@ package com.multipad.multipad
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -831,23 +833,15 @@ object EntryMatcher {
         }
 
         val effectiveDomains = (sanitizedDetectedDomains + aliasDomains).toSet()
-
-        // Only allow package token title matching for native non-browser apps when neither web domains nor package aliases exist
-        val allowTitleTokenMatching = !isBrowser &&
-            sanitizedDetectedDomains.isEmpty() &&
-            aliasDomains.isEmpty() &&
-            cleanPkg.isNotEmpty()
-        val pkgTokens = if (allowTitleTokenMatching) {
-            cleanPkg.split('.').filter { it.length >= 3 && it !in NOISE_TOKENS }
-        } else {
-            emptyList()
-        }
-        val pkgTokenRegexes = pkgTokens.map { tok ->
-            Regex("\\b${Regex.escape(tok)}\\b", RegexOption.IGNORE_CASE)
-        }
+        val expectedAndroidAppUri = if (cleanPkg.isNotEmpty()) "androidapp://$cleanPkg" else ""
 
         fun score(entry: AutofillCredentialEntry): Int {
             var s = 0
+            val rawWebsite = entry.website.trim().lowercase(Locale.US)
+            if (expectedAndroidAppUri.isNotEmpty() && rawWebsite == expectedAndroidAppUri) {
+                s += 100
+            }
+
             val host = DomainExtractorCore.extractCleanHost(entry.website) ?: ""
 
             if (host.isNotEmpty()) {
@@ -864,15 +858,6 @@ object EntryMatcher {
                                 s += 60
                             }
                         }
-                    }
-                }
-            }
-
-            if (pkgTokenRegexes.isNotEmpty()) {
-                val combinedTitle = "${entry.title} $host"
-                for (regex in pkgTokenRegexes) {
-                    if (regex.containsMatchIn(combinedTitle)) {
-                        s += 30
                     }
                 }
             }
@@ -1067,6 +1052,174 @@ class AccessibilityEventGate(
         if (currentEventTypes != 0) {
             currentEventTypes = 0
             applyEventTypes(0)
+        }
+    }
+}
+
+object AutofillLockPolicy {
+    fun canServeCredentials(isVaultUnlocked: Boolean): Boolean = isVaultUnlocked
+}
+
+object AutofillAadSpec {
+    const val INDEX_V2 = "multipad:autofill:index:v2"
+    const val PENDING_V2 = "multipad:autofill:pending:v2"
+    const val BIOMETRIC_MK_V1 = "multipad:biometric:mk:v1"
+}
+
+/**
+ * Policy gating AssistStructure ViewNode.webDomain extraction.
+ * Non-browser apps can spoof webDomain on custom views/WebViews, so webDomain
+ * is ONLY trusted when the foreground package is a certificate-verified browser.
+ */
+object WebDomainPolicy {
+    fun shouldTrustWebDomain(isVerifiedBrowser: Boolean): Boolean = isVerifiedBrowser
+}
+
+/**
+ * Verifies Android browser APK signing certificate SHA-256 digests so a malicious
+ * sideloaded APK cannot spoof a browser package name to abuse webDomain or URL-bar extraction.
+ */
+object BrowserSignatureVerifier {
+    // Official release signing certificate SHA-256 fingerprints (lowercase hex, no colons).
+    val TRUSTED_BROWSER_CERT_SHA256: Map<String, Set<String>> = mapOf(
+        // Google Chrome (Google LLC release signing key)
+        "com.android.chrome" to setOf(
+            "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83",
+        ),
+        "com.chrome.beta" to setOf(
+            "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83",
+        ),
+        "com.chrome.dev" to setOf(
+            "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83",
+        ),
+        "com.chrome.canary" to setOf(
+            "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83",
+        ),
+        // Mozilla Firefox family
+        "org.mozilla.firefox" to setOf(
+            "a78b62a5165b4494b2fead9e76a280d22d937fee6251aece599446b2ea319b04",
+        ),
+        "org.mozilla.firefox_beta" to setOf(
+            "a78b62a5165b4494b2fead9e76a280d22d937fee6251aece599446b2ea319b04",
+            "f562c08f30778686d2a47b858f45e9ef357083085cb2891a96c409f360e9cab9",
+        ),
+        "org.mozilla.fenix" to setOf(
+            "5004779088e7f988d5bc5cc5f8798febf4f8cd084a1b2a46efd4c8ee4aeaf211",
+            "77eac4ceed36afefba76179931dd4cc195ab0cd54baf355d215e7bbdd28e402a",
+            "f562c08f30778686d2a47b858f45e9ef357083085cb2891a96c409f360e9cab9",
+        ),
+        "org.mozilla.focus" to setOf(
+            "6203a473be36d64ee37f87fa500edbc79eab930610ab9b9fa4ca7d5c1f1b4ffc",
+        ),
+        // Brave Browser
+        "com.brave.browser" to setOf(
+            "9c2db70513515fdbfbbc585b3edf3d7123d4dc67c94ffd306361c1d79bbf18ac",
+        ),
+        // Microsoft Edge
+        "com.microsoft.emmx" to setOf(
+            "f6a17139956be7c7dd0e537710025dd21690ae805b20b619eed9d6678ac46b28",
+            "01e1999710a82c2749b4d50c445dc85d670b6136089d0a766a73827c82a1eac9",
+        ),
+        // Samsung Internet
+        "com.sec.android.app.sbrowser" to setOf(
+            "34df0e7a9f1cf1892e45c056b4973cd81ccf148a4050d11aea4ac5a65f900a42",
+        ),
+        // Opera
+        "com.opera.browser" to setOf(
+            "5d6afbf87f652af04647ada0df634cf22370900b164b09d50bd23aa2cb5285b8",
+        ),
+        // DuckDuckGo
+        "com.duckduckgo.mobile.android" to setOf(
+            "bb7bb31c573c46a1da7fc5c528a6acf432108456feec50810c7f33694eb3d2d4",
+        ),
+        // Vivaldi
+        "com.vivaldi.browser" to setOf(
+            "e8a78544655ba8c09817f732768f5689b1662ec4b2bc5a0bc0ec138d33ca3d1e",
+        ),
+    )
+
+    fun normalizeDigest(raw: String): String =
+        raw.trim().lowercase(Locale.US).replace(":", "").replace(" ", "")
+
+    fun sha256Hex(certBytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(certBytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xff))
+        }
+        return sb.toString()
+    }
+
+    fun isVerifiedBrowser(packageName: String, installedCertSha256s: Set<String>): Boolean {
+        val cleanPkg = packageName.trim().lowercase(Locale.US)
+        val expected = TRUSTED_BROWSER_CERT_SHA256[cleanPkg] ?: return false
+        if (installedCertSha256s.isEmpty()) return false
+        return installedCertSha256s.any { normalizeDigest(it) in expected }
+    }
+}
+
+/**
+ * Cryptographic in-process single-use nonce registry used to authenticate internal
+ * quick-search / autofill-auth intents dispatched to exported MainActivity.
+ */
+object InternalIntentAuthenticator {
+    const val DEFAULT_TTL_MS = 60_000L
+    private const val MAX_ACTIVE_NONCES = 32
+    private val secureRandom = SecureRandom()
+    private val lock = Any()
+    private val nonces = LinkedHashMap<String, Long>()
+
+    fun issueNonce(nowMs: Long = System.currentTimeMillis()): String = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        while (nonces.size >= MAX_ACTIVE_NONCES) {
+            val oldest = nonces.keys.firstOrNull() ?: break
+            nonces.remove(oldest)
+        }
+        val bytes = ByteArray(32)
+        secureRandom.nextBytes(bytes)
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xff))
+        }
+        val token = sb.toString()
+        nonces[token] = nowMs
+        token
+    }
+
+    fun consumeAndVerify(
+        token: String?,
+        nowMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = DEFAULT_TTL_MS,
+    ): Boolean = synchronized(lock) {
+        pruneExpiredLocked(nowMs, ttlMs)
+        if (token.isNullOrBlank() || token.length != 64) return false
+        val candidateBytes = token.toByteArray(Charsets.UTF_8)
+        var matchedKey: String? = null
+        for ((stored, issuedAt) in nonces) {
+            if (nowMs >= issuedAt && (nowMs - issuedAt) <= ttlMs) {
+                if (MessageDigest.isEqual(stored.toByteArray(Charsets.UTF_8), candidateBytes)) {
+                    matchedKey = stored
+                }
+            }
+        }
+        if (matchedKey != null) {
+            nonces.remove(matchedKey)
+            return true
+        }
+        return false
+    }
+
+    fun clearAll() = synchronized(lock) {
+        nonces.clear()
+    }
+
+    private fun pruneExpiredLocked(nowMs: Long, ttlMs: Long = DEFAULT_TTL_MS) {
+        val it = nonces.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (nowMs < entry.value || (nowMs - entry.value) > ttlMs) {
+                it.remove()
+            }
         }
     }
 }

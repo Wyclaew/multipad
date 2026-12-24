@@ -1,5 +1,6 @@
 package com.multipad.multipad
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
@@ -31,12 +32,20 @@ data class PendingCredentialEntry(
  */
 object AutofillCryptoStore {
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-    private const val KEY_ALIAS = "multipad_autofill_ks_key_v1"
+    private const val LEGACY_KEY_ALIAS = "multipad_autofill_ks_key_v1"
+    private const val KEY_ALIAS = "multipad_autofill_ks_key_v2"
     private const val PREFS_NAME = "multipad_autofill_store"
-    private const val PREF_CIPHERTEXT = "encrypted_index_v1"
-    private const val PREF_IV = "encrypted_index_iv_v1"
-    private const val PREF_PENDING_CIPHERTEXT = "encrypted_pending_v1"
-    private const val PREF_PENDING_IV = "encrypted_pending_iv_v1"
+    private const val PREF_CIPHERTEXT = "encrypted_index_v2"
+    private const val PREF_IV = "encrypted_index_iv_v2"
+    private const val PREF_PENDING_CIPHERTEXT = "encrypted_pending_v2"
+    private const val PREF_PENDING_IV = "encrypted_pending_iv_v2"
+    private const val LEGACY_PREF_CIPHERTEXT = "encrypted_index_v1"
+    private const val LEGACY_PREF_IV = "encrypted_index_iv_v1"
+    private const val LEGACY_PREF_INDEX_AAD_V2 = "encrypted_index_aad_v2"
+    private const val LEGACY_PREF_PENDING_CIPHERTEXT = "encrypted_pending_v1"
+    private const val LEGACY_PREF_PENDING_IV = "encrypted_pending_iv_v1"
+    private const val LEGACY_PREF_PENDING_AAD_V2 = "encrypted_pending_aad_v2"
+    private const val AUTH_VALIDITY_SECONDS = 300
 
     private val lock = Any()
     private val inMemoryEntries = ArrayList<AutofillCredentialEntry>()
@@ -48,18 +57,27 @@ object AutofillCryptoStore {
     fun isVaultUnlocked(): Boolean = vaultUnlocked
 
     fun setVaultUnlocked(unlocked: Boolean) {
-        vaultUnlocked = unlocked
+        synchronized(lock) {
+            vaultUnlocked = unlocked
+            if (!unlocked) {
+                inMemoryEntries.clear()
+            }
+        }
     }
 
-    private fun getOrCreateKey(): SecretKey {
-        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+    private fun isDeviceSecure(context: Context): Boolean {
+        return try {
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            km?.isDeviceSecure == true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
-        val keyGenerator = KeyGenerator.getInstance(
-            KeyProperties.KEY_ALGORITHM_AES,
-            KEYSTORE_PROVIDER,
-        )
+    private fun buildKeyGenSpec(
+        useStrongBox: Boolean,
+        requireUserAuth: Boolean,
+    ): KeyGenParameterSpec {
         val specBuilder = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
@@ -69,11 +87,62 @@ object AutofillCryptoStore {
             .setKeySize(256)
             .setRandomizedEncryptionRequired(true)
 
+        if (requireUserAuth) {
+            specBuilder.setUserAuthenticationRequired(true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                specBuilder.setUserAuthenticationParameters(
+                    AUTH_VALIDITY_SECONDS,
+                    KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL,
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                specBuilder.setUserAuthenticationValidityDurationSeconds(AUTH_VALIDITY_SECONDS)
+            }
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             specBuilder.setInvalidatedByBiometricEnrollment(false)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            specBuilder.setUnlockedDeviceRequired(true)
+            if (useStrongBox) {
+                specBuilder.setIsStrongBoxBacked(true)
+            }
+        }
+        return specBuilder.build()
+    }
 
-        keyGenerator.init(specBuilder.build())
+    private fun getOrCreateKey(context: Context): SecretKey {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+
+        // Clean up legacy v1 key alias if present
+        try {
+            if (ks.containsAlias(LEGACY_KEY_ALIAS)) {
+                ks.deleteEntry(LEGACY_KEY_ALIAS)
+            }
+        } catch (_: Exception) {
+        }
+
+        val requireUserAuth = isDeviceSecure(context)
+        val keyGenerator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            KEYSTORE_PROVIDER,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                keyGenerator.init(
+                    buildKeyGenSpec(useStrongBox = true, requireUserAuth = requireUserAuth),
+                )
+                return keyGenerator.generateKey()
+            } catch (_: Exception) {
+                // Device lacks StrongBox hardware security module; fall back cleanly to TEE
+            }
+        }
+        keyGenerator.init(
+            buildKeyGenSpec(useStrongBox = false, requireUserAuth = requireUserAuth),
+        )
         return keyGenerator.generateKey()
     }
 
@@ -109,10 +178,11 @@ object AutofillCryptoStore {
             )
         }
 
+        val plaintext = array.toString().toByteArray(StandardCharsets.UTF_8)
         try {
-            val plaintext = array.toString().toByteArray(StandardCharsets.UTF_8)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(context))
+            cipher.updateAAD(AutofillAadSpec.INDEX_V2.toByteArray(StandardCharsets.UTF_8))
             val encryptedBytes = cipher.doFinal(plaintext)
             val iv = cipher.iv
 
@@ -120,9 +190,14 @@ object AutofillCryptoStore {
                 .edit()
                 .putString(PREF_CIPHERTEXT, Base64.encodeToString(encryptedBytes, Base64.NO_WRAP))
                 .putString(PREF_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
+                .remove(LEGACY_PREF_CIPHERTEXT)
+                .remove(LEGACY_PREF_IV)
+                .remove(LEGACY_PREF_INDEX_AAD_V2)
                 .apply()
         } catch (e: Exception) {
             android.util.Log.e("AutofillCryptoStore", "Error in keystore/storage operation", e)
+        } finally {
+            plaintext.fill(0)
         }
     }
 
@@ -149,10 +224,16 @@ object AutofillCryptoStore {
             .edit()
             .remove(PREF_CIPHERTEXT)
             .remove(PREF_IV)
+            .remove(LEGACY_PREF_CIPHERTEXT)
+            .remove(LEGACY_PREF_IV)
+            .remove(LEGACY_PREF_INDEX_AAD_V2)
             .apply()
     }
 
     fun loadEntries(context: Context): List<AutofillCredentialEntry> = synchronized(lock) {
+        if (!vaultUnlocked) {
+            return emptyList()
+        }
         if (inMemoryEntries.isNotEmpty()) {
             return ArrayList(inMemoryEntries)
         }
@@ -161,12 +242,15 @@ object AutofillCryptoStore {
         val ctB64 = prefs.getString(PREF_CIPHERTEXT, null) ?: return emptyList()
         val ivB64 = prefs.getString(PREF_IV, null) ?: return emptyList()
 
+        var plainBytes: ByteArray? = null
         return try {
             val ct = Base64.decode(ctB64, Base64.DEFAULT)
             val iv = Base64.decode(ivB64, Base64.DEFAULT)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-            val plainBytes = cipher.doFinal(ct)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(context), GCMParameterSpec(128, iv))
+            // Unconditionally enforce INDEX_V2 AAD (no unauthenticated downgrade flag).
+            cipher.updateAAD(AutofillAadSpec.INDEX_V2.toByteArray(StandardCharsets.UTF_8))
+            plainBytes = cipher.doFinal(ct)
             val json = JSONArray(String(plainBytes, StandardCharsets.UTF_8))
 
             val result = ArrayList<AutofillCredentialEntry>(json.length())
@@ -189,6 +273,8 @@ object AutofillCryptoStore {
         } catch (e: Exception) {
             android.util.Log.e("AutofillCryptoStore", "Error loading entries from keystore/storage", e)
             emptyList()
+        } finally {
+            plainBytes?.fill(0)
         }
     }
 
@@ -217,10 +303,11 @@ object AutofillCryptoStore {
             })
         }
 
+        val plaintext = array.toString().toByteArray(StandardCharsets.UTF_8)
         try {
-            val plaintext = array.toString().toByteArray(StandardCharsets.UTF_8)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(context))
+            cipher.updateAAD(AutofillAadSpec.PENDING_V2.toByteArray(StandardCharsets.UTF_8))
             val encryptedBytes = cipher.doFinal(plaintext)
             val iv = cipher.iv
 
@@ -228,9 +315,14 @@ object AutofillCryptoStore {
                 .edit()
                 .putString(PREF_PENDING_CIPHERTEXT, Base64.encodeToString(encryptedBytes, Base64.NO_WRAP))
                 .putString(PREF_PENDING_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
+                .remove(LEGACY_PREF_PENDING_CIPHERTEXT)
+                .remove(LEGACY_PREF_PENDING_IV)
+                .remove(LEGACY_PREF_PENDING_AAD_V2)
                 .apply()
         } catch (e: Exception) {
             android.util.Log.e("AutofillCryptoStore", "Error in keystore/storage operation", e)
+        } finally {
+            plaintext.fill(0)
         }
     }
 
@@ -243,12 +335,15 @@ object AutofillCryptoStore {
         val ctB64 = prefs.getString(PREF_PENDING_CIPHERTEXT, null) ?: return emptyList()
         val ivB64 = prefs.getString(PREF_PENDING_IV, null) ?: return emptyList()
 
+        var plainBytes: ByteArray? = null
         return try {
             val ct = Base64.decode(ctB64, Base64.DEFAULT)
             val iv = Base64.decode(ivB64, Base64.DEFAULT)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-            val plainBytes = cipher.doFinal(ct)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(context), GCMParameterSpec(128, iv))
+            // Unconditionally enforce PENDING_V2 AAD (no unauthenticated downgrade flag).
+            cipher.updateAAD(AutofillAadSpec.PENDING_V2.toByteArray(StandardCharsets.UTF_8))
+            plainBytes = cipher.doFinal(ct)
             val json = JSONArray(String(plainBytes, StandardCharsets.UTF_8))
 
             val result = ArrayList<PendingCredentialEntry>(json.length())
@@ -272,6 +367,8 @@ object AutofillCryptoStore {
         } catch (e: Exception) {
             android.util.Log.e("AutofillCryptoStore", "Error loading pending credentials from keystore/storage", e)
             emptyList()
+        } finally {
+            plainBytes?.fill(0)
         }
     }
 
@@ -281,6 +378,9 @@ object AutofillCryptoStore {
             .edit()
             .remove(PREF_PENDING_CIPHERTEXT)
             .remove(PREF_PENDING_IV)
+            .remove(LEGACY_PREF_PENDING_CIPHERTEXT)
+            .remove(LEGACY_PREF_PENDING_IV)
+            .remove(LEGACY_PREF_PENDING_AAD_V2)
             .apply()
     }
 }

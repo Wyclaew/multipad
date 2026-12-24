@@ -215,7 +215,7 @@ void main() {
           masterPassword: 'MasterPassword#2026',
           useArgon2id: false,
         );
-        await auth.enableQuickPin('4321');
+        await auth.enableQuickPin('432198');
         auth.lockVault();
       });
 
@@ -290,11 +290,11 @@ void main() {
       expect(find.textContaining('locked'), findsOneWidget);
       expect(find.textContaining('garanti.com.tr'), findsOneWidget);
 
-      await tester.enterText(find.byType(TextField).first, '4321');
+      await tester.enterText(find.byType(TextField).first, '432198');
       await tester.tap(find.widgetWithText(FilledButton, 'Unlock'));
       await tester.pump();
       await tester.runAsync(() async {
-        for (int i = 0; i < 60 && !auth.isUnlocked; i++) {
+        for (int i = 0; i < 120 && !auth.isUnlocked; i++) {
           await Future<void>.delayed(const Duration(milliseconds: 25));
         }
       });
@@ -303,6 +303,14 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(auth.isUnlocked, isTrue);
+      // S1: Zero-confirmation auto-fill after unlock must NOT send credentials automatically
+      expect(returnedQuickFill, isNull);
+      expect(find.text('Garanti BBVA Mobile'), findsOneWidget);
+
+      // Explicit 1-tap Quick Fill confirmation sends the matched credential + live TOTP
+      await tester.tap(find.byTooltip('Quick Fill'));
+      await tester.pumpAndSettle();
+
       expect(returnedQuickFill, isNotNull);
       expect(returnedQuickFill!['username'], '12345678');
       expect(returnedQuickFill!['password'], 'BankPassword!99');
@@ -1028,8 +1036,19 @@ void main() {
         ivBase64: keptRow['iv'] as String,
         macBase64: keptRow['mac'] as String,
         masterKey: newKey,
+        aad: CryptoService.vaultItemAad('keep-item', 'note'),
       );
       expect(decryptedKept, contains('Active Note'));
+      // Empty AAD must fail MAC verification (row/type swap protection)
+      await expectLater(
+        () => CryptoService().decryptData(
+          ciphertextBase64: keptRow['encrypted_payload'] as String,
+          ivBase64: keptRow['iv'] as String,
+          macBase64: keptRow['mac'] as String,
+          masterKey: newKey,
+        ),
+        throwsA(anything),
+      );
     });
 
     testWidgets('Cold-start MultiPadApp(showSplash: true) + Quick Tile survives past 1.8s SplashScreen transition', (tester) async {

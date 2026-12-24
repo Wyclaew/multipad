@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:local_auth/local_auth.dart';
 import '../constants.dart';
+import 'native_bridge_service.dart';
 
 enum BiometricRetrieveStatus {
   success,
@@ -34,11 +36,26 @@ class BiometricService {
   BiometricRetrieveStatus? get lastRetrieveStatus => _lastRetrieveStatus;
 
   final FlutterSecureStorage _secureStorage;
+  final bool _useHardwareAndroidBridge;
+
+  /// True when Android hardware-keystore BiometricPrompt (CryptoObject) handles
+  /// enrollment authentication directly inside [enableBiometrics].
+  bool get usesHardwareAndroidBridge => _useHardwareAndroidBridge;
+
+  static const String _keyBiometricHardwareBound =
+      'multipad_biometric_hw_bound_v1';
 
   BiometricService({
     LocalAuthentication? localAuth,
     FlutterSecureStorage? secureStorage,
+    bool? useHardwareAndroidBridge,
   })  : _localAuth = localAuth ?? LocalAuthentication(),
+        _useHardwareAndroidBridge = useHardwareAndroidBridge ??
+            (localAuth == null &&
+                secureStorage == null &&
+                !kIsWeb &&
+                Platform.isAndroid &&
+                !Platform.environment.containsKey('FLUTTER_TEST')),
         _secureStorage = secureStorage ??
             const FlutterSecureStorage(
               mOptions: MacOsOptions(
@@ -75,12 +92,14 @@ class BiometricService {
   }
 
   /// Authenticate user using biometric prompt (Touch ID / Fingerprint)
-  Future<bool> authenticate({String reason = 'MultiPad kasanızı açmak için onaylayın'}) async {
+  Future<bool> authenticate({
+    String reason = 'MultiPad kasanızı açmak için onaylayın',
+  }) async {
     try {
       return await _localAuth.authenticate(
         localizedReason: reason,
         options: const AuthenticationOptions(
-          biometricOnly: false,
+          biometricOnly: true,
           stickyAuth: true,
           useErrorDialogs: true,
         ),
@@ -108,8 +127,43 @@ class BiometricService {
   /// calling `SecItemUpdate` against a stale ad-hoc ACL.
   Future<void> enableBiometrics(List<int> masterKey) async {
     final String keyBase64 = base64Encode(masterKey);
+    if (_useHardwareAndroidBridge) {
+      final storedHw =
+          await NativeBridgeService.storeBiometricMasterKeyHardware(
+        masterKeyBase64: keyBase64,
+        reason: 'Biyometrik kilit açma anahtarını donanım kasasına kaydetmek için onaylayın',
+      );
+      if (storedHw == true) {
+        // Purge any legacy unauthenticated software-gated key copy
+        try {
+          await _secureStorage.delete(key: AppConstants.keyBiometricMasterKey);
+        } catch (_) {}
+        try {
+          await _secureStorage.delete(key: _keyBiometricHardwareBound);
+        } catch (_) {}
+        try {
+          await _secureStorage.delete(key: AppConstants.keyBiometricEnabled);
+        } catch (_) {}
+        await _secureStorage.write(
+          key: _keyBiometricHardwareBound,
+          value: 'true',
+        );
+        await _secureStorage.write(
+          key: AppConstants.keyBiometricEnabled,
+          value: 'true',
+        );
+        return;
+      }
+      if (storedHw == false) {
+        throw Exception('Donanım biyometrik anahtar kaydı onaylanmadı veya başarısız oldu.');
+      }
+    }
+
     try {
       await _secureStorage.delete(key: AppConstants.keyBiometricMasterKey);
+    } catch (_) {}
+    try {
+      await _secureStorage.delete(key: _keyBiometricHardwareBound);
     } catch (_) {}
     try {
       await _secureStorage.delete(key: AppConstants.keyBiometricEnabled);
@@ -126,11 +180,17 @@ class BiometricService {
 
   /// Disable biometric unlock and purge key from secure storage
   Future<void> disableBiometrics() async {
+    if (_useHardwareAndroidBridge) {
+      await NativeBridgeService.clearBiometricMasterKeyHardware();
+    }
     try {
       await _secureStorage.delete(key: AppConstants.keyBiometricMasterKey);
     } catch (e) {
       debugPrint('SecureStorage delete master key error: $e');
     }
+    try {
+      await _secureStorage.delete(key: _keyBiometricHardwareBound);
+    } catch (_) {}
     try {
       await _secureStorage.delete(key: AppConstants.keyBiometricEnabled);
       await _secureStorage.write(
@@ -172,6 +232,49 @@ class BiometricService {
       return const BiometricRetrieveResult(
         status: BiometricRetrieveStatus.disabled,
       );
+    }
+
+    if (_useHardwareAndroidBridge) {
+      String? hwFlag;
+      try {
+        hwFlag = await _secureStorage.read(key: _keyBiometricHardwareBound);
+      } catch (_) {}
+      if (hwFlag == 'true') {
+        final hwRes =
+            await NativeBridgeService.retrieveBiometricMasterKeyHardware(
+          reason:
+              'MultiPad kasanızın şifresini çözmek için biyometrik doğrulama yapın',
+        );
+        final hwStatus = hwRes?['status']?.toString();
+        if (hwStatus == 'success') {
+          final b64 = hwRes?['masterKeyBase64']?.toString();
+          if (b64 != null && b64.isNotEmpty) {
+            final decoded = base64Decode(b64);
+            _lastRetrieveStatus = BiometricRetrieveStatus.success;
+            return BiometricRetrieveResult(
+              status: BiometricRetrieveStatus.success,
+              masterKey: decoded,
+            );
+          }
+          _lastRetrieveStatus = BiometricRetrieveStatus.keyMissingOrUnreadable;
+          return const BiometricRetrieveResult(
+            status: BiometricRetrieveStatus.keyMissingOrUnreadable,
+          );
+        }
+        if (hwStatus == 'cancelled') {
+          _lastRetrieveStatus = BiometricRetrieveStatus.authFailedOrCancelled;
+          return const BiometricRetrieveResult(
+            status: BiometricRetrieveStatus.authFailedOrCancelled,
+          );
+        }
+        if (hwStatus == 'missing' || hwStatus == 'invalidated' || hwStatus == 'error') {
+          _lastRetrieveStatus = BiometricRetrieveStatus.keyMissingOrUnreadable;
+          return BiometricRetrieveResult(
+            status: BiometricRetrieveStatus.keyMissingOrUnreadable,
+            error: hwRes?['error'],
+          );
+        }
+      }
     }
 
     final bool authenticated = await authenticate(

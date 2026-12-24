@@ -10,6 +10,16 @@
 
 namespace {
 
+#ifndef WDA_NONE
+#define WDA_NONE 0x00000000
+#endif
+#ifndef WDA_MONITOR
+#define WDA_MONITOR 0x00000001
+#endif
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+
 constexpr UINT kTrayCallbackMessage = WM_APP + 101;
 constexpr UINT kTrayIconId = 1;
 constexpr int kHotKeyQuickSearchId = 1;
@@ -60,6 +70,7 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   SetupNativeMethodChannel();
+  SetDisplayCaptureProtection(true);
   last_is_maximized_ = (::IsZoomed(GetHandle()) != FALSE);
   last_is_visible_ = true;
   SyncDesktopShell(tray_enabled_, hotkey_enabled_);
@@ -116,6 +127,9 @@ void FlutterWindow::SetupNativeMethodChannel() {
           }
           const bool copied = CopyConfidentialToClipboard(text);
           result->Success(flutter::EncodableValue(copied));
+        } else if (method == "clearClipboard") {
+          const bool cleared = ClearConfidentialClipboardIfUnchanged();
+          result->Success(flutter::EncodableValue(cleared));
         } else if (method == "configureDesktopShell") {
           bool tray = true;
           bool hotkey = true;
@@ -172,7 +186,19 @@ void FlutterWindow::SetupNativeMethodChannel() {
           HWND hwnd = GetHandle();
           bool is_max = (hwnd != nullptr) && ::IsZoomed(hwnd);
           result->Success(flutter::EncodableValue(is_max));
-        } else if (method == "setFlagSecure" || method == "setMulticastLock") {
+        } else if (method == "setFlagSecure") {
+          bool enabled = true;
+          if (args != nullptr) {
+            auto it = args->find(flutter::EncodableValue("enabled"));
+            if (it != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it->second)) {
+                enabled = *b;
+              }
+            }
+          }
+          const bool applied = SetDisplayCaptureProtection(enabled);
+          result->Success(flutter::EncodableValue(applied));
+        } else if (method == "setMulticastLock") {
           result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();
@@ -223,7 +249,40 @@ bool FlutterWindow::CopyConfidentialToClipboard(const std::string& utf8_text) {
   }
 
   CloseClipboard();
+  if (wrote_text) {
+    last_copied_clipboard_seq_ = ::GetClipboardSequenceNumber();
+  }
   return wrote_text;
+}
+
+bool FlutterWindow::ClearConfidentialClipboardIfUnchanged() {
+  if (last_copied_clipboard_seq_.has_value() &&
+      ::GetClipboardSequenceNumber() != *last_copied_clipboard_seq_) {
+    return true;
+  }
+  HWND hwnd = GetHandle();
+  if (!OpenClipboard(hwnd)) {
+    return false;
+  }
+  const bool cleared = (::EmptyClipboard() != FALSE);
+  CloseClipboard();
+  if (cleared) {
+    last_copied_clipboard_seq_.reset();
+  }
+  return cleared;
+}
+
+bool FlutterWindow::SetDisplayCaptureProtection(bool enabled) {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) return false;
+  if (!enabled) {
+    return ::SetWindowDisplayAffinity(hwnd, WDA_NONE) != FALSE;
+  }
+  if (::SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != FALSE) {
+    return true;
+  }
+  // Fallback for Windows 10 builds prior to 2004 that lack WDA_EXCLUDEFROMCAPTURE
+  return ::SetWindowDisplayAffinity(hwnd, WDA_MONITOR) != FALSE;
 }
 
 void FlutterWindow::SyncDesktopShell(bool tray_enabled, bool hotkey_enabled) {

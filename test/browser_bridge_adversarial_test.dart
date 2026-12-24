@@ -889,6 +889,7 @@ void main() {
         initialToken: 'suite8-token-2026',
         initialPairingCode: '987654',
         onSaveItem: (item) async => lastSavedItem = item,
+        onConfirmCredentialUpdate: (_, __) async => true,
       );
       await bridge.start(port: 0);
     });

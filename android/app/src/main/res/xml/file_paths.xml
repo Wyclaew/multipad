@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <cache-path name="multipad_cache" path="/" />
-    <external-cache-path name="multipad_ext_cache" path="/" />
-    <files-path name="multipad_files" path="/" />
+    <!-- Restrict FileProvider exposure strictly to verified APK update staging directory. -->
+    <cache-path name="apk_updates" path="apk_updates/" />
 </paths>

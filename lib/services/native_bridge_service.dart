@@ -247,9 +247,11 @@ class NativeBridgeService {
     _channel.setMethodCallHandler(null);
   }
 
-  /// Toggles screen capture protection (Android FLAG_SECURE / macOS NSWindow.sharingType).
+  /// Toggles screen capture protection (Android FLAG_SECURE / macOS NSWindow.sharingType / Windows WDA_EXCLUDEFROMCAPTURE).
   static Future<void> setFlagSecure(bool enabled) async {
-    if (kIsWeb || !(Platform.isAndroid || Platform.isMacOS)) return;
+    if (kIsWeb || !(Platform.isAndroid || Platform.isMacOS || Platform.isWindows)) {
+      return;
+    }
     try {
       await _channel.invokeMethod('setFlagSecure', {'enabled': enabled});
     } on MissingPluginException {
@@ -280,6 +282,31 @@ class NativeBridgeService {
       return false;
     } catch (e) {
       debugPrint('copyConfidential error: $e');
+      return false;
+    }
+  }
+
+  /// Clears the native OS clipboard safely (using Android 9+ `clearPrimaryClip()` so
+  /// Android 10+ background clipboard clearing works even when clipboard reads are blocked,
+  /// and macOS/Windows sequence checks so newer user clipboard items aren't clobbered).
+  static Future<bool> clearClipboard({String? expectedText}) async {
+    if (kIsWeb) return false;
+    if (!(Platform.isAndroid ||
+        Platform.isMacOS ||
+        Platform.isWindows ||
+        Platform.environment.containsKey('FLUTTER_TEST'))) {
+      return false;
+    }
+    try {
+      final result = await _channel.invokeMethod<bool>(
+        'clearClipboard',
+        expectedText != null ? {'expectedText': expectedText} : null,
+      );
+      return result == true;
+    } on MissingPluginException {
+      return false;
+    } catch (e) {
+      debugPrint('clearClipboard error: $e');
       return false;
     }
   }
@@ -552,6 +579,82 @@ class NativeBridgeService {
     } catch (e) {
       debugPrint('returnToPreviousApp error: $e');
       return false;
+    }
+  }
+
+  /// Clears pending autofill credentials and any queued Android QuickFill payload on lock/logout.
+  static Future<void> clearPendingAutofillQueue() async {
+    _lastQuickSearchContext = null;
+    if (kIsWeb) return;
+    if (!Platform.isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod('clearPendingQuickFillQueue');
+    } on MissingPluginException {
+      // Ignored when plugin channel is unavailable (e.g., tests).
+    } catch (e) {
+      debugPrint('clearPendingQuickFillQueue error: $e');
+    }
+    await clearPendingAutofillCredentials();
+  }
+
+  /// Stores the Master Key wrapped under a hardware-keystore biometric-bound key
+  /// (Android Keystore `setUserAuthenticationRequired(true)` + BiometricPrompt CryptoObject).
+  /// Returns `true` when hardware binding succeeded, or `null` if unavailable on this platform.
+  static Future<bool?> storeBiometricMasterKeyHardware({
+    required String masterKeyBase64,
+    required String reason,
+  }) async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<bool>(
+        'storeBiometricMasterKeyHardware',
+        {
+          'masterKeyBase64': masterKeyBase64,
+          'reason': reason,
+        },
+      );
+    } on MissingPluginException {
+      return null;
+    } catch (e) {
+      debugPrint('storeBiometricMasterKeyHardware error: $e');
+      return false;
+    }
+  }
+
+  /// Retrieves the Master Key using a hardware-bound biometric prompt (CryptoObject).
+  /// Returns a map `{status: 'success'|'cancelled'|'missing'|'unsupported', masterKeyBase64?: ...}`.
+  static Future<Map<String, dynamic>?> retrieveBiometricMasterKeyHardware({
+    required String reason,
+  }) async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      final res = await _channel.invokeMethod<dynamic>(
+        'retrieveBiometricMasterKeyHardware',
+        {'reason': reason},
+      );
+      if (res is Map) {
+        return Map<String, dynamic>.from(res);
+      }
+      return null;
+    } on MissingPluginException {
+      return null;
+    } catch (e) {
+      debugPrint('retrieveBiometricMasterKeyHardware error: $e');
+      return {'status': 'error', 'error': e.toString()};
+    }
+  }
+
+  /// Purges any hardware-bound biometric Master Key material.
+  static Future<void> clearBiometricMasterKeyHardware() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod('clearBiometricMasterKeyHardware');
+    } on MissingPluginException {
+      // Ignored when plugin channel is unavailable
+    } catch (e) {
+      debugPrint('clearBiometricMasterKeyHardware error: $e');
     }
   }
 

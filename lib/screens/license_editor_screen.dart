@@ -40,22 +40,42 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
   String? _folderId;
   late bool _isFavorite;
   late bool _isPinned;
-  bool _obscureKey = false;
+  bool _obscureKey = true;
   bool _isSaving = false;
+  bool _lastDirtyState = false;
 
-  late String _originalTitle;
-  late String _originalKey;
+  late String _originalSnapshot;
+
+  void _syncDirtyState() {
+    final dirty = _hasUnsavedChanges;
+    if (dirty != _lastDirtyState && mounted) {
+      setState(() => _lastDirtyState = dirty);
+    }
+  }
+
+  String _computeSnapshot() => [
+        _titleController.text,
+        _productController.text,
+        _keyController.text,
+        _licensedToController.text,
+        _purchaseDateController.text,
+        _expiryDateController.text,
+        _notesController.text,
+        _folderId ?? '',
+        _tags.join(','),
+        _customFields.map((f) => '${f.id}:${f.label}:${f.value}:${f.type.name}').join('|'),
+        _isFavorite.toString(),
+        _isPinned.toString(),
+      ].join('\u0000');
 
   @override
   void initState() {
     super.initState();
     final item = widget.initialItem;
-    _originalTitle = item?.title ?? '';
-    _originalKey = item?.licenseKey ?? '';
 
-    _titleController = TextEditingController(text: _originalTitle);
+    _titleController = TextEditingController(text: item?.title ?? '');
     _productController = TextEditingController(text: item?.productName ?? '');
-    _keyController = TextEditingController(text: _originalKey);
+    _keyController = TextEditingController(text: item?.licenseKey ?? '');
     _licensedToController = TextEditingController(
       text: item?.licensedTo ?? '',
     );
@@ -74,6 +94,18 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
     _folderId = item?.folderId ?? widget.initialFolderId;
     _isFavorite = item?.isFavorite ?? false;
     _isPinned = item?.isPinned ?? false;
+    _originalSnapshot = _computeSnapshot();
+    for (final ctrl in [
+      _titleController,
+      _productController,
+      _keyController,
+      _licensedToController,
+      _purchaseDateController,
+      _expiryDateController,
+      _notesController,
+    ]) {
+      ctrl.addListener(_syncDirtyState);
+    }
   }
 
   @override
@@ -89,9 +121,7 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
     super.dispose();
   }
 
-  bool get _hasUnsavedChanges =>
-      _titleController.text != _originalTitle ||
-      _keyController.text != _originalKey;
+  bool get _hasUnsavedChanges => _computeSnapshot() != _originalSnapshot;
 
   Future<void> _copyField(String value, String label) async {
     final timeout = context.read<SettingsProvider>().clipboardTimeoutSeconds;
@@ -132,8 +162,7 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
       isPinned: _isPinned,
     );
     await vault.saveItem(updated);
-    _originalTitle = _titleController.text;
-    _originalKey = _keyController.text;
+    _originalSnapshot = _computeSnapshot();
     if (mounted) {
       setState(() => _isSaving = false);
       Navigator.pop(context);
@@ -165,17 +194,24 @@ class _LicenseEditorScreenState extends State<LicenseEditorScreen> {
         final discard = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: const Text('Kaydedilmemiş Değişiklikler'),
-            content: const Text('Değişiklikleri kaydetmeden çıkmak istiyor musunuz?'),
+            title: Text(
+              l10n.tr('Kaydedilmemiş Değişiklikler', 'Unsaved Changes'),
+            ),
+            content: Text(
+              l10n.tr(
+                'Değişiklikleri kaydetmeden çıkmak istiyor musunuz?',
+                'Discard unsaved changes and leave?',
+              ),
+            ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Kal'),
+                child: Text(l10n.tr('Düzenlemeye Devam Et', 'Keep Editing')),
               ),
               TextButton(
                 onPressed: () => Navigator.pop(ctx, true),
                 style: TextButton.styleFrom(foregroundColor: Colors.red),
-                child: const Text('Çık'),
+                child: Text(l10n.tr('Kaydetmeden Çık', 'Discard')),
               ),
             ],
           ),

@@ -35,6 +35,20 @@ class SupabaseService {
   /// Instance-level session check (overridable in tests with fake services).
   bool get hasActiveSession => isInitialized && currentUser != null;
 
+  /// Instance-level active user ID accessor (overridable in tests with fake services).
+  String? get activeUserId => currentUser?.id;
+
+  /// Validates that [url] is a strictly HTTPS Supabase endpoint (rejects plaintext HTTP and malformed URLs).
+  static bool isValidSupabaseUrl(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return false;
+    if (uri.scheme.toLowerCase() != 'https') return false;
+    if (uri.userInfo.isNotEmpty) return false;
+    return true;
+  }
+
   /// Initializes Supabase with either saved configuration, constants, or user-supplied config.
   /// Supports clean dynamic re-initialization (e.g. during cross-device pairing) and serializes
   /// concurrent initialization attempts so startup + background biometric reconnect never race.
@@ -51,6 +65,12 @@ class SupabaseService {
           .trim();
 
       if (url.isEmpty || anonKey.isEmpty) {
+        _isInitialized = false;
+        return false;
+      }
+
+      if (!isValidSupabaseUrl(url)) {
+        debugPrint('Supabase initialize rejected non-HTTPS or invalid URL.');
         _isInitialized = false;
         return false;
       }
@@ -220,20 +240,39 @@ class SupabaseService {
     );
   }
 
-  /// Updates user master salt and auth password in Supabase during password change
+  /// Updates user auth password FIRST, then master salt in Supabase during password change.
+  /// If updating `user_profiles.master_salt` fails after auth password changed, rolls back
+  /// the auth password to [previousAuthPassword] (when provided) to prevent split-brain lockout.
   Future<void> updateMasterSaltAndAuthPassword({
     required String newMasterSalt,
     required String newAuthPassword,
+    String? previousAuthPassword,
   }) async {
     if (_client == null || currentUser == null) return;
-
-    await _client!.from('user_profiles').update({
-      'master_salt': newMasterSalt,
-    }).eq('id', currentUser!.id);
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
 
     await _client!.auth.updateUser(
       UserAttributes(password: newAuthPassword),
     );
+
+    try {
+      await _client!.from('user_profiles').update({
+        'master_salt': newMasterSalt,
+      }).eq('id', currentUser!.id);
+    } catch (e) {
+      if (previousAuthPassword != null && previousAuthPassword.isNotEmpty) {
+        try {
+          await _client!.auth.updateUser(
+            UserAttributes(password: previousAuthPassword),
+          );
+        } catch (rollbackErr) {
+          debugPrint('Auth password rollback failed after salt update error: $rollbackErr');
+        }
+      }
+      rethrow;
+    }
   }
 
   /// Sign out local session (preserving other paired devices)
@@ -264,7 +303,7 @@ class SupabaseService {
   Future<List<Factor>> listTotpFactors() async {
     if (_client == null || currentUser == null) return [];
     final res = await _client!.auth.mfa.listFactors();
-    return res.totp;
+    return res.totp.where((f) => f.status == FactorStatus.verified).toList();
   }
 
   Future<List<Factor>> listAllMfaFactors() async {
@@ -309,6 +348,9 @@ class SupabaseService {
   /// Fetch all vault items (including deletion tombstones for accurate offline sync)
   Future<List<Map<String, dynamic>>> fetchVaultItems() async {
     if (_client == null || currentUser == null) return [];
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
 
     final response = await _client!
         .from('vault_items')
@@ -322,6 +364,9 @@ class SupabaseService {
   /// Upsert an encrypted item
   Future<void> upsertVaultItem(Map<String, dynamic> itemMap) async {
     if (_client == null || currentUser == null) return;
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
 
     final dataToSave = Map<String, dynamic>.from(itemMap);
     dataToSave.remove('dirty');
@@ -335,6 +380,9 @@ class SupabaseService {
   /// Soft delete an item (tombstone) so that other devices sync the deletion
   Future<void> deleteVaultItem(String itemId) async {
     if (_client == null || currentUser == null) return;
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
 
     final nowIso = DateTime.now().toUtc().toIso8601String();
     await _client!.from('vault_items').update({
@@ -348,7 +396,9 @@ class SupabaseService {
   RealtimeChannel? subscribeToVaultChanges(
     void Function(PostgresChangePayload payload) onData,
   ) {
-    if (_client == null || currentUser == null) return null;
+    if (_client == null || currentUser == null || requiresMfaVerification()) {
+      return null;
+    }
 
     final channel = _client!.channel('public:vault_items:${currentUser!.id}');
     channel
@@ -371,6 +421,9 @@ class SupabaseService {
   /// Full ciphertext blobs are fetched on-demand via [fetchVaultAttachmentById].
   Future<List<Map<String, dynamic>>> fetchVaultAttachments() async {
     if (_client == null || currentUser == null) return [];
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
 
     final response = await _client!
         .from('vault_attachments')
@@ -386,6 +439,9 @@ class SupabaseService {
     String attachmentId,
   ) async {
     if (_client == null || currentUser == null) return null;
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
 
     final response = await _client!
         .from('vault_attachments')
@@ -401,6 +457,9 @@ class SupabaseService {
   /// Upsert an encrypted vault attachment blob.
   Future<void> upsertVaultAttachment(Map<String, dynamic> attachmentMap) async {
     if (_client == null || currentUser == null) return;
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
 
     final dataToSave = Map<String, dynamic>.from(attachmentMap);
     dataToSave.remove('dirty');
@@ -415,6 +474,9 @@ class SupabaseService {
   /// Soft delete an attachment tombstone in Supabase.
   Future<void> deleteVaultAttachment(String attachmentId) async {
     if (_client == null || currentUser == null) return;
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
 
     final nowIso = DateTime.now().toUtc().toIso8601String();
     await _client!
@@ -430,6 +492,9 @@ class SupabaseService {
   /// Soft delete all attachment tombstones belonging to an item in Supabase.
   Future<void> deleteVaultAttachmentsForItem(String itemId) async {
     if (_client == null || currentUser == null) return;
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
 
     final nowIso = DateTime.now().toUtc().toIso8601String();
     await _client!
@@ -446,7 +511,9 @@ class SupabaseService {
   RealtimeChannel? subscribeToVaultAttachmentChanges(
     void Function(PostgresChangePayload payload) onData,
   ) {
-    if (_client == null || currentUser == null) return null;
+    if (_client == null || currentUser == null || requiresMfaVerification()) {
+      return null;
+    }
 
     final channel =
         _client!.channel('public:vault_attachments:${currentUser!.id}');
@@ -472,7 +539,9 @@ class SupabaseService {
     required String platform,
     required String appVersion,
   }) async {
-    if (_client == null || currentUser == null) return false;
+    if (_client == null || currentUser == null || requiresMfaVerification()) {
+      return false;
+    }
     try {
       await _client!.rpc(
         'register_user_device',
@@ -494,6 +563,9 @@ class SupabaseService {
   /// Returns `null` when the `user_devices` table/migration is unavailable on the server.
   Future<List<Map<String, dynamic>>?> fetchConnectedDevices() async {
     if (_client == null || currentUser == null) return [];
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
     try {
       final response = await _client!
           .from('user_devices')
@@ -527,6 +599,9 @@ class SupabaseService {
     if (_client == null || currentUser == null) {
       throw Exception('Bulut oturumu aktif değil.');
     }
+    if (requiresMfaVerification()) {
+      throw Exception('MFA (aal2) doğrulaması gereklidir.');
+    }
     final res = await _client!.rpc(
       'revoke_user_session',
       params: {'target_device_id': targetDeviceId},
@@ -534,27 +609,29 @@ class SupabaseService {
     return res == true;
   }
 
-  /// Best-effort marks all OTHER device records as revoked (paired with `SignOutScope.others`).
+  /// Marks all OTHER device records as revoked via hardened SECURITY DEFINER RPC
+  /// (paired with `SignOutScope.others`).
   Future<void> markOtherDevicesRevoked(String currentDeviceId) async {
-    if (_client == null || currentUser == null) return;
+    if (_client == null || currentUser == null || requiresMfaVerification()) {
+      return;
+    }
     try {
-      await _client!
-          .from('user_devices')
-          .update({
-            'is_revoked': true,
-            'revoked_at': DateTime.now().toUtc().toIso8601String(),
-          })
-          .eq('user_id', currentUser!.id)
-          .neq('device_id', currentDeviceId);
+      await _client!.rpc(
+        'revoke_other_user_sessions',
+        params: {'p_current_device_id': currentDeviceId},
+      );
     } catch (e) {
-      debugPrint('markOtherDevicesRevoked notice: $e');
+      debugPrint('markOtherDevicesRevoked RPC notice: $e');
     }
   }
 
   /// Checks whether [deviceId] has been marked revoked on the server.
   /// Returns `false` if offline or if the `user_devices` migration is not yet installed.
   Future<bool> isDeviceRevoked(String deviceId) async {
-    if (_client == null || currentUser == null || deviceId.isEmpty) {
+    if (_client == null ||
+        currentUser == null ||
+        deviceId.isEmpty ||
+        requiresMfaVerification()) {
       return false;
     }
     try {
@@ -576,7 +653,9 @@ class SupabaseService {
   RealtimeChannel? subscribeToDeviceChanges(
     void Function(PostgresChangePayload payload) onData,
   ) {
-    if (_client == null || currentUser == null) return null;
+    if (_client == null || currentUser == null || requiresMfaVerification()) {
+      return null;
+    }
 
     final channel = _client!.channel('public:user_devices:${currentUser!.id}');
     channel

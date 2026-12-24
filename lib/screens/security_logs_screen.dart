@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
 import '../l10n/app_localizations.dart';
+import '../providers/auth_provider.dart';
 import '../services/security_log_service.dart';
 
 class SecurityLogsScreen extends StatefulWidget {
@@ -22,8 +24,32 @@ class _SecurityLogsScreenState extends State<SecurityLogsScreen> {
     _load();
   }
 
+  bool _isDuressSession() {
+    try {
+      return context.read<AuthProvider>().isDuressMode;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> _load() async {
     setState(() => _loading = true);
+    if (_isDuressSession()) {
+      if (mounted) {
+        setState(() {
+          _logs = [
+            SecurityLogEntry(
+              id: 'decoy-session-unlock',
+              timestamp: DateTime.now().toUtc(),
+              type: SecurityEventType.unlockSuccess,
+              detail: 'Kasa ana parola ile açıldı.',
+            ),
+          ];
+          _loading = false;
+        });
+      }
+      return;
+    }
     final list = await _service.loadLogs();
     if (mounted) {
       setState(() {
@@ -34,25 +60,35 @@ class _SecurityLogsScreenState extends State<SecurityLogsScreen> {
   }
 
   Future<void> _clearLogs() async {
+    final l10n = context.l10n;
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Güvenlik Günlüğünü Temizle'),
-        content: const Text('Tüm şifreli yerel güvenlik kayıtları silinsin mi?'),
+        title: Text(l10n.tr('Güvenlik Günlüğünü Temizle', 'Clear Security Logs')),
+        content: Text(
+          l10n.tr(
+            'Tüm şifreli yerel güvenlik kayıtları silinsin mi?',
+            'Delete all encrypted local security log entries?',
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('İptal'),
+            child: Text(l10n.cancel),
           ),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Temizle'),
+            child: Text(l10n.tr('Temizle', 'Clear')),
           ),
         ],
       ),
     );
     if (confirm == true) {
+      if (_isDuressSession()) {
+        if (mounted) setState(() => _logs = []);
+        return;
+      }
       await _service.clearLogs();
       await _load();
     }

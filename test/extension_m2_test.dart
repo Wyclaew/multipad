@@ -524,8 +524,9 @@ void main() {
         policies['ExtensionSettings'][ExtensionInstallerService.extensionId]['install_url'],
         'file:///Users/my%20user/MultiPad/extension/multipad-firefox.xpi',
       );
+      // S9 hardening: never globally disable Firefox extension signature checks
       expect(
-        policies['Preferences']['xpinstall.signatures.required']['Value'],
+        (policies['Preferences'] as Map?)?.containsKey('xpinstall.signatures.required') ?? false,
         isFalse,
       );
 

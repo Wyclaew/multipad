@@ -3,6 +3,34 @@
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:48292';
 const BRIDGE_FETCH_TIMEOUT_MS = 4000;
 let autoPairInFlight = null;
+let inMemoryPairingToken = '';
+
+/**
+ * Validates that a bridge URL strictly targets loopback (127.0.0.1 or localhost)
+ * over HTTP with a valid non-privileged port and no userinfo/path/query/fragment.
+ */
+function isValidBridgeUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') return false;
+    const port = Number(parsed.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return false;
+    if (parsed.pathname && parsed.pathname !== '/') return false;
+    if (parsed.search || parsed.hash) return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function normalizeBridgeUrl(rawUrl) {
+  if (!isValidBridgeUrl(rawUrl)) return DEFAULT_BRIDGE_URL;
+  const parsed = new URL(rawUrl.trim());
+  return `${parsed.protocol}//${parsed.hostname}:${parsed.port}`;
+}
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = BRIDGE_FETCH_TIMEOUT_MS) {
   if (typeof AbortController === 'undefined') {
@@ -25,27 +53,36 @@ async function getStoredConfig() {
   let pairingToken = '';
   let bridgeUrl = DEFAULT_BRIDGE_URL;
 
-  // Prefer in-memory session storage for sensitive pairing token when available
+  // Store & read sensitive pairing token exclusively in session/in-memory storage
+  // (never persisted in plaintext storage.local on disk).
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session) {
     try {
       const sData = await chrome.storage.session.get(['pairingToken', 'bridgeUrl']);
-      if (sData && sData.pairingToken) pairingToken = sData.pairingToken;
-      if (sData && sData.bridgeUrl) bridgeUrl = sData.bridgeUrl;
+      if (sData && typeof sData.pairingToken === 'string' && sData.pairingToken) {
+        pairingToken = sData.pairingToken;
+      }
+      if (sData && sData.bridgeUrl) {
+        bridgeUrl = normalizeBridgeUrl(sData.bridgeUrl);
+      }
     } catch (_) {}
   }
 
-  // Fallback to local storage for missing token or bridgeUrl
-  if (
-    (!pairingToken || bridgeUrl === DEFAULT_BRIDGE_URL) &&
-    typeof chrome !== 'undefined' &&
-    chrome.storage &&
-    chrome.storage.local
-  ) {
+  if (!pairingToken && inMemoryPairingToken) {
+    pairingToken = inMemoryPairingToken;
+  }
+
+  // Read only non-secret bridgeUrl from local storage (strictly validated to loopback)
+  // and purge any legacy plaintext pairingToken previously written to storage.local.
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
     try {
       const lData = await chrome.storage.local.get(['pairingToken', 'bridgeUrl']);
-      if (!pairingToken && lData && lData.pairingToken) pairingToken = lData.pairingToken;
+      if (lData && lData.pairingToken) {
+        try {
+          await chrome.storage.local.remove(['pairingToken']);
+        } catch (_) {}
+      }
       if (bridgeUrl === DEFAULT_BRIDGE_URL && lData && lData.bridgeUrl) {
-        bridgeUrl = lData.bridgeUrl;
+        bridgeUrl = normalizeBridgeUrl(lData.bridgeUrl);
       }
     } catch (_) {}
   }
@@ -57,19 +94,22 @@ async function getStoredConfig() {
 }
 
 async function setStoredToken(token) {
+  inMemoryPairingToken = typeof token === 'string' ? token : '';
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session) {
     try {
-      await chrome.storage.session.set({ pairingToken: token });
+      await chrome.storage.session.set({ pairingToken: inMemoryPairingToken });
     } catch (_) {}
   }
+  // Never store plaintext bearer token in persistent storage.local; remove any legacy copy.
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
     try {
-      await chrome.storage.local.set({ pairingToken: token });
+      await chrome.storage.local.remove(['pairingToken']);
     } catch (_) {}
   }
 }
 
 async function clearStoredToken() {
+  inMemoryPairingToken = '';
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session) {
     try {
       await chrome.storage.session.remove(['pairingToken']);
@@ -282,11 +322,12 @@ async function tryAutoPairFromInstallTabs() {
         return { success: false, error: status.error || 'Bridge offline' };
       }
 
-      if (status.autoPairArmed === true || hasInstallTab) {
+      // Only attempt auto-pair when the user has an active local desktop install tab open
+      if (hasInstallTab) {
         return await autoPairBridge();
       }
 
-      return { success: false, error: 'Auto-pairing is not armed' };
+      return { success: false, error: 'Auto-pairing requires an active MultiPad install tab' };
     } finally {
       autoPairInFlight = null;
     }
@@ -545,6 +586,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onStartup)
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     DEFAULT_BRIDGE_URL,
+    isValidBridgeUrl,
+    normalizeBridgeUrl,
     getStoredConfig,
     setStoredToken,
     clearStoredToken,

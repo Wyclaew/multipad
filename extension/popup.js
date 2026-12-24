@@ -1,5 +1,5 @@
 // MultiPad Extension Popup Controller
-// MultiPad v1.6.0
+// MultiPad v1.6.1
 
 const EFF_WORDLIST = [
   'account', 'accurate', 'achieve', 'acoustic', 'acquire', 'action', 'active',
@@ -345,10 +345,18 @@ function determineBridgeState(res) {
   return 'unpaired';
 }
 
-function shouldRolloverTotpStep(lastStep, epochSeconds) {
-  const currentStep = Math.floor(epochSeconds / 30);
+function shouldRolloverTotpStep(lastStep, epochSeconds, period = 30) {
+  const safePeriod = Number.isFinite(period) && period > 0 ? period : 30;
+  const currentStep = Math.floor(epochSeconds / safePeriod);
   const rolled = lastStep !== null && currentStep !== lastStep;
   return { rolled, currentStep };
+}
+
+function formatOtpCode(code) {
+  const clean = String(code || '').trim();
+  if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  if (clean.length === 8) return `${clean.slice(0, 4)} ${clean.slice(4)}`;
+  return clean;
 }
 
 function hasVersionMismatch(bridgeVersion, extensionVersion) {
@@ -435,7 +443,7 @@ if (typeof document !== 'undefined') {
     let currentTab = null;
     let allCredentials = [];
     let totpTickerInterval = null;
-    let lastTotpStep = null;
+    const lastTotpStepByPeriod = new Map();
     let activeTabName = 'vault';
     let generatorMode = 'password';
     let bannerTimer = null;
@@ -446,7 +454,7 @@ if (typeof document !== 'undefined') {
         chrome.runtime &&
         chrome.runtime.getManifest &&
         chrome.runtime.getManifest()?.version) ||
-      '1.6.0';
+      '1.6.1';
     if (footerVersion) {
       footerVersion.innerText = `MultiPad v${extVersion}`;
     }
@@ -807,11 +815,7 @@ if (typeof document !== 'undefined') {
 
           const totpCode = document.createElement('span');
           totpCode.className = 'totp-code';
-          const formattedCode =
-            cred.totp.length === 6
-              ? `${cred.totp.slice(0, 3)} ${cred.totp.slice(3)}`
-              : cred.totp;
-          totpCode.innerText = formattedCode;
+          totpCode.innerText = formatOtpCode(cred.totp);
           totpCodeRow.appendChild(totpCode);
 
           const copyTotpBadge = document.createElement('span');
@@ -831,7 +835,10 @@ if (typeof document !== 'undefined') {
             copyText(cred.totp, copyTotpBadge, 'Copy');
           };
 
+          const rawPeriod = Number(cred.totpPeriod);
+          const safePeriod = Number.isFinite(rawPeriod) && rawPeriod > 0 ? rawPeriod : 30;
           totpBox.dataset.totpBox = 'true';
+          totpBox.dataset.totpPeriod = String(safePeriod);
           card.appendChild(totpBox);
         }
 
@@ -851,15 +858,20 @@ if (typeof document !== 'undefined') {
     }
 
     // -------------------------------------------------------------------------
-    // Animated Live TOTP Countdown Ticker (RFC 6238 30s cycle)
+    // Animated Live TOTP Countdown Ticker (RFC 6238 dynamic period)
     // -------------------------------------------------------------------------
     function updateTotpVisuals() {
       const epochSeconds = Math.floor(Date.now() / 1000);
-      const secondsRemaining = 30 - (epochSeconds % 30);
-      const percentage = (secondsRemaining / 30) * 100;
-
       const totpBoxes = document.querySelectorAll('[data-totp-box="true"]');
+      const activePeriods = new Set();
+
       totpBoxes.forEach((box) => {
+        const rawPeriod = Number(box.dataset && box.dataset.totpPeriod);
+        const period = Number.isFinite(rawPeriod) && rawPeriod > 0 ? rawPeriod : 30;
+        activePeriods.add(period);
+        const secondsRemaining = period - (epochSeconds % period);
+        const percentage = (secondsRemaining / period) * 100;
+
         const label = box.querySelector('.totp-seconds-label');
         if (label) label.innerText = `${secondsRemaining}s`;
 
@@ -873,9 +885,22 @@ if (typeof document !== 'undefined') {
         }
       });
 
-      const rollover = shouldRolloverTotpStep(lastTotpStep, epochSeconds);
-      lastTotpStep = rollover.currentStep;
-      if (rollover.rolled) {
+      if (activePeriods.size === 0) {
+        activePeriods.add(30);
+      }
+
+      let anyRolled = false;
+      for (const period of activePeriods) {
+        const prevStep = lastTotpStepByPeriod.has(period)
+          ? lastTotpStepByPeriod.get(period)
+          : null;
+        const rollover = shouldRolloverTotpStep(prevStep, epochSeconds, period);
+        lastTotpStepByPeriod.set(period, rollover.currentStep);
+        if (rollover.rolled) {
+          anyRolled = true;
+        }
+      }
+      if (anyRolled) {
         loadCredentials();
       }
     }

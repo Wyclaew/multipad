@@ -39,6 +39,9 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
   bool _isGeneratingToken = false;
   Timer? _countdownTimer;
   int _remainingSeconds = 0;
+  String? _pendingSasCode;
+  String? _pendingSasPeerIp;
+  Completer<bool>? _pendingApprovalCompleter;
 
   // Receive (Client) state
   RawDatagramSocket? _discoverySocket;
@@ -51,6 +54,7 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
   final _manualPortController = TextEditingController();
   final _tokenInputController = TextEditingController();
   final _tokenPinController = TextEditingController();
+  bool _obscureTokenPin = true;
   bool _isConnecting = false;
   String? _clientStatusMsg;
   bool _clientSuccess = false;
@@ -71,6 +75,9 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
     _countdownTimer?.cancel();
     _staleCleanupTimer?.cancel();
     _popDelayTimer?.cancel();
+    if (_pendingApprovalCompleter != null && !_pendingApprovalCompleter!.isCompleted) {
+      _pendingApprovalCompleter!.complete(false);
+    }
     _hostSession?.stop();
     _discoverySocket?.close();
     NativeBridgeService.setMulticastLock(false);
@@ -87,6 +94,12 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
 
   Future<void> _startPairingHost() async {
     final auth = context.read<AuthProvider>();
+    if (_pendingApprovalCompleter != null && !_pendingApprovalCompleter!.isCompleted) {
+      _pendingApprovalCompleter!.complete(false);
+    }
+    _pendingApprovalCompleter = null;
+    _pendingSasCode = null;
+    _pendingSasPeerIp = null;
     await _hostSession?.stop();
     _countdownTimer?.cancel();
 
@@ -110,8 +123,31 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
           setState(() {
             _hostStatus = status;
             _hostStatusMessage = message;
+            if (status != PairingHostStatus.awaitingApproval) {
+              _pendingSasCode = null;
+              _pendingSasPeerIp = null;
+            }
             if (status == PairingHostStatus.paired) {
               _countdownTimer?.cancel();
+            }
+          });
+        },
+        onManualApprovalRequired: (sasCode, peerIp) {
+          if (!mounted) return Future.value(false);
+          // Prevent concurrent SAS TOCTOU overwrite: reject incoming requests while an approval dialog is active.
+          if (_pendingApprovalCompleter != null &&
+              !_pendingApprovalCompleter!.isCompleted) {
+            return Future.value(false);
+          }
+          final completer = Completer<bool>();
+          _pendingApprovalCompleter = completer;
+          setState(() {
+            _pendingSasCode = sasCode;
+            _pendingSasPeerIp = peerIp;
+          });
+          return completer.future.whenComplete(() {
+            if (identical(_pendingApprovalCompleter, completer)) {
+              _pendingApprovalCompleter = null;
             }
           });
         },
@@ -155,10 +191,10 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
 
   Future<void> _generateSetupToken({bool lightweightFallback = false}) async {
     final pin = _tokenPinController.text.trim();
-    if (pin.length < 6) {
+    if (pin.length < 10) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Lütfen en az 6 haneli geçici PIN / şifre belirleyin.'),
+          content: Text('Lütfen en az 10 karakterli güçlü bir aktarım şifresi belirleyin.'),
         ),
       );
       return;
@@ -238,6 +274,8 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
     List<String>? overrideIps,
     int? overridePort,
     String? overridePin,
+    String? expectedHostPubKeyFingerprint,
+    String? qrSecret,
   }) async {
     var ips = overrideIps ?? _selectedDevice?.allIps ?? const <String>[];
     var port = overridePort ?? _selectedDevice?.port;
@@ -260,10 +298,17 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
           }
         }
         final parsedPort = int.tryParse(rawPort);
-        if (parsedPort == null || parsedPort < 1 || parsedPort > 65535) {
+        if (!PairingService.isValidPairingPort(parsedPort)) {
           setState(
             () => _clientStatusMsg =
-                'Lütfen geçerli bir port numarası (1-65535) girin.',
+                'Lütfen geçerli bir port numarası (1024-65535) girin.',
+          );
+          return;
+        }
+        if (!PairingService.isValidLanHostIp(rawIp, allowLoopback: true)) {
+          setState(
+            () => _clientStatusMsg =
+                'Lütfen geçerli bir yerel ağ (LAN) IP adresi girin.',
           );
           return;
         }
@@ -296,6 +341,16 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
         hostIps: ips,
         port: port,
         pin: pin,
+        expectedHostPubKeyFingerprint: expectedHostPubKeyFingerprint,
+        qrSecret: qrSecret,
+        onSasGenerated: (sas) {
+          if (!mounted || (qrSecret != null && qrSecret.isNotEmpty)) return;
+          final formatted = '${sas.substring(0, 3)} ${sas.substring(3)}';
+          setState(() {
+            _clientStatusMsg =
+                'Güvenlik Kodu (SAS): $formatted — Diğer cihazda bu kodu onaylayın...';
+          });
+        },
       );
       await _applyPairingSuccess(payload);
     } catch (e) {
@@ -318,7 +373,7 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
     if (scanned == null || scanned.trim().isEmpty || !mounted) return;
 
     final clean = scanned.trim();
-    if (clean.startsWith('MPPAIR:v1:')) {
+    if (clean.startsWith('MPPAIR:v2:')) {
       final parsed = PairingService.parseQrPairingUri(clean);
       if (parsed == null) {
         setState(() => _clientStatusMsg = 'QR eşleştirme verisi okunamadı.');
@@ -330,6 +385,8 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
         overrideIps: parsed.ips,
         overridePort: parsed.port,
         overridePin: parsed.pin,
+        expectedHostPubKeyFingerprint: parsed.expectedHostPubKeyFingerprint,
+        qrSecret: parsed.qrSecret,
       );
       return;
     }
@@ -337,12 +394,12 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
     if (clean.startsWith('MPSETUP:')) {
       _tokenInputController.text = clean;
       _tabController.animateTo(1);
-      if (_tokenPinController.text.trim().length >= 6) {
+      if (_tokenPinController.text.trim().length >= 10) {
         await _applyToken();
       } else {
         setState(() {
           _clientStatusMsg =
-              'Aktarım kodu QR ile tarandı! Şimdi geçici şifreyi girip "Kodu Çöz"e dokunun.';
+              'Aktarım kodu QR ile tarandı! Şimdi koruma şifresini girip "Kodu Çöz"e dokunun.';
         });
       }
       return;
@@ -574,6 +631,74 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
                     ],
                   ],
                   const SizedBox(height: 12),
+                  if (_hostStatus == PairingHostStatus.awaitingApproval &&
+                      _pendingSasCode != null) ...[
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: Colors.amber),
+                      ),
+                      child: Column(
+                        children: [
+                          Text(
+                            'Güvenlik Kodu Doğrulaması (SAS)',
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          if (_pendingSasPeerIp != null)
+                            Text(
+                              'İstek: $_pendingSasPeerIp',
+                              style: TextStyle(fontSize: 11, color: theme.hintColor),
+                            ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '${_pendingSasCode!.substring(0, 3)} ${_pendingSasCode!.substring(3)}',
+                            style: theme.textTheme.headlineMedium?.copyWith(
+                              fontWeight: FontWeight.bold,
+                              fontFamily: 'monospace',
+                              letterSpacing: 4,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: OutlinedButton(
+                                  onPressed: () {
+                                    final activeCompleter = _pendingApprovalCompleter;
+                                    if (activeCompleter != null &&
+                                        !activeCompleter.isCompleted) {
+                                      _pendingApprovalCompleter = null;
+                                      activeCompleter.complete(false);
+                                    }
+                                  },
+                                  child: const Text('Reddet'),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: FilledButton(
+                                  onPressed: () {
+                                    final activeCompleter = _pendingApprovalCompleter;
+                                    if (activeCompleter != null &&
+                                        !activeCompleter.isCompleted) {
+                                      _pendingApprovalCompleter = null;
+                                      activeCompleter.complete(true);
+                                    }
+                                  },
+                                  child: const Text('Onayla ve Gönder'),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
                   Text(
                     _hostStatusMessage,
                     textAlign: TextAlign.center,
@@ -625,10 +750,55 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
             const SizedBox(height: 16),
             TextField(
               controller: _tokenPinController,
-              obscureText: true,
-              decoration: const InputDecoration(
-                labelText: 'Tek Kullanımlık Koruma Şifresi (en az 6 hane)',
-                prefixIcon: Icon(Icons.password),
+              obscureText: _obscureTokenPin,
+              style: const TextStyle(fontFamily: 'monospace'),
+              decoration: InputDecoration(
+                labelText: 'Tek Kullanımlık Koruma Şifresi (en az 10 karakter)',
+                prefixIcon: const Icon(Icons.password),
+                suffixIcon: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      tooltip: _obscureTokenPin ? 'Şifreyi Göster' : 'Şifreyi Gizle',
+                      icon: Icon(
+                        _obscureTokenPin ? Icons.visibility : Icons.visibility_off,
+                      ),
+                      onPressed: () =>
+                          setState(() => _obscureTokenPin = !_obscureTokenPin),
+                    ),
+                    IconButton(
+                      tooltip: 'Şifreyi Kopyala',
+                      icon: const Icon(Icons.copy),
+                      onPressed: () async {
+                        final pass = _tokenPinController.text.trim();
+                        if (pass.isEmpty) return;
+                        await ClipboardService.copySecurely(
+                          pass,
+                          timeoutSeconds: 120,
+                        );
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Koruma şifresi kopyalandı (120 sn sonra panodan temizlenir).',
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                    IconButton(
+                      tooltip: 'Güçlü Kod Üret',
+                      icon: const Icon(Icons.auto_fix_high),
+                      onPressed: () {
+                        setState(() {
+                          _tokenPinController.text =
+                              PairingService.generateStrongTransferPassphrase();
+                          _obscureTokenPin = false;
+                        });
+                      },
+                    ),
+                  ],
+                ),
               ),
             ),
             const SizedBox(height: 12),
@@ -932,7 +1102,7 @@ class _DevicePairingScreenState extends State<DevicePairingScreen>
               controller: _tokenPinController,
               obscureText: true,
               decoration: const InputDecoration(
-                labelText: 'Koruma Şifresi (en az 6 hane)',
+                labelText: 'Koruma Şifresi (en az 10 karakter)',
                 prefixIcon: Icon(Icons.password),
               ),
             ),

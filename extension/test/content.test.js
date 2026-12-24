@@ -421,7 +421,17 @@ test('content.js captures submission on button without explicit type inside <for
   dom.load();
   userInput.value = 'bob';
   passInput.value = 'SuperSecret123';
-  defaultBtn.dispatchEvent({ type: 'click' });
+  // Untrusted synthetic click from page JS must be ignored
+  defaultBtn.dispatchEvent({ type: 'click', isTrusted: false });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(
+    dom.sentMessages.some((m) => m.action === 'CAPTURE_CREDENTIAL'),
+    false,
+    'Untrusted synthetic click must NOT capture credentials'
+  );
+
+  // Trusted user click must trigger submission capture
+  defaultBtn.dispatchEvent({ type: 'click', isTrusted: true });
 
   await new Promise((r) => setTimeout(r, 80));
   const capture = dom.sentMessages.find((m) => m.action === 'CAPTURE_CREDENTIAL');
@@ -450,9 +460,13 @@ test('content.js badgeHost mousedown opens suggestions on unfocused input, toggl
   const badgeHost = dom.body.children.find((c) => c.classList.contains('multipad-field-badge-host'));
   assert.ok(badgeHost, 'Badge host should be attached');
 
-  // Unfocused click -> focuses input, opens dropdown, does NOT immediately close
+  // Untrusted synthetic mousedown/focus from page JS must NOT open dropdown
+  badgeHost.dispatchEvent({ type: 'mousedown', isTrusted: false, preventDefault() {}, stopPropagation() {} });
+  assert.equal(dom.documentMock.getElementById('multipad-autofill-host'), null);
+
+  // Unfocused trusted click -> focuses input, opens dropdown, does NOT immediately close
   assert.equal(dom.documentMock.activeElement, null);
-  badgeHost.dispatchEvent({ type: 'mousedown', preventDefault() {}, stopPropagation() {} });
+  badgeHost.dispatchEvent({ type: 'mousedown', isTrusted: true, preventDefault() {}, stopPropagation() {} });
   assert.equal(dom.documentMock.activeElement, passInput);
   assert.ok(
     dom.documentMock.getElementById('multipad-autofill-host'),
@@ -464,16 +478,16 @@ test('content.js badgeHost mousedown opens suggestions on unfocused input, toggl
     'QUERY_CREDENTIALS must be sent once on first badge click'
   );
 
-  // Second click while open -> closes dropdown
-  badgeHost.dispatchEvent({ type: 'mousedown', preventDefault() {}, stopPropagation() {} });
+  // Second trusted click while open -> closes dropdown
+  badgeHost.dispatchEvent({ type: 'mousedown', isTrusted: true, preventDefault() {}, stopPropagation() {} });
   assert.equal(
     dom.documentMock.getElementById('multipad-autofill-host'),
     null,
     'Second badge click must close #multipad-autofill-host'
   );
 
-  // Third click while input is already focused -> re-opens dropdown
-  badgeHost.dispatchEvent({ type: 'mousedown', preventDefault() {}, stopPropagation() {} });
+  // Third trusted click while input is already focused -> re-opens dropdown
+  badgeHost.dispatchEvent({ type: 'mousedown', isTrusted: true, preventDefault() {}, stopPropagation() {} });
   assert.ok(
     dom.documentMock.getElementById('multipad-autofill-host'),
     'Third badge click while already focused must re-open #multipad-autofill-host'
@@ -504,7 +518,7 @@ test('content.js badgeHost mousedown on unfocused input sends QUERY_CREDENTIALS 
   const beforeClick = dom.sentMessages.filter((m) => m.action === 'QUERY_CREDENTIALS').length;
 
   // Clicking badge on unfocused input with empty credentials must query at most once
-  badgeHost.dispatchEvent({ type: 'mousedown', preventDefault() {}, stopPropagation() {} });
+  badgeHost.dispatchEvent({ type: 'mousedown', isTrusted: true, preventDefault() {}, stopPropagation() {} });
   const afterClick = dom.sentMessages.filter((m) => m.action === 'QUERY_CREDENTIALS').length;
   assert.equal(dom.documentMock.activeElement, passInput);
   assert.equal(
@@ -549,7 +563,7 @@ test('content.js Shadow DOM badgeHost mousedown sends QUERY_CREDENTIALS exactly 
   assert.ok(emptyBadge, 'Badge host should be attached for Shadow DOM input');
 
   const beforeEmptyClick = emptyDom.sentMessages.filter((m) => m.action === 'QUERY_CREDENTIALS').length;
-  emptyBadge.dispatchEvent({ type: 'mousedown', preventDefault() {}, stopPropagation() {} });
+  emptyBadge.dispatchEvent({ type: 'mousedown', isTrusted: true, preventDefault() {}, stopPropagation() {} });
   const afterEmptyClick = emptyDom.sentMessages.filter((m) => m.action === 'QUERY_CREDENTIALS').length;
 
   assert.equal(emptyDom.documentMock.activeElement, emptyShadowHost);
@@ -578,7 +592,7 @@ test('content.js Shadow DOM badgeHost mousedown sends QUERY_CREDENTIALS exactly 
   assert.ok(fullBadge, 'Badge host should be attached for Shadow DOM input');
 
   const beforeFullClick = fullDom.sentMessages.filter((m) => m.action === 'QUERY_CREDENTIALS').length;
-  fullBadge.dispatchEvent({ type: 'mousedown', preventDefault() {}, stopPropagation() {} });
+  fullBadge.dispatchEvent({ type: 'mousedown', isTrusted: true, preventDefault() {}, stopPropagation() {} });
   const afterFullClick = fullDom.sentMessages.filter((m) => m.action === 'QUERY_CREDENTIALS').length;
 
   assert.equal(fullDom.documentMock.activeElement, fullShadowHost);
@@ -599,13 +613,59 @@ test('content.js Shadow DOM badgeHost mousedown sends QUERY_CREDENTIALS exactly 
   );
 
   // Second click toggles closed
-  fullBadge.dispatchEvent({ type: 'mousedown', preventDefault() {}, stopPropagation() {} });
+  fullBadge.dispatchEvent({ type: 'mousedown', isTrusted: true, preventDefault() {}, stopPropagation() {} });
   assert.equal(fullDom.documentMock.getElementById('multipad-autofill-host'), null);
 
   // Third click while shadow input remains focused re-opens dropdown
-  fullBadge.dispatchEvent({ type: 'mousedown', preventDefault() {}, stopPropagation() {} });
+  fullBadge.dispatchEvent({ type: 'mousedown', isTrusted: true, preventDefault() {}, stopPropagation() {} });
   assert.ok(
     fullDom.documentMock.getElementById('multipad-autofill-host'),
     'Third click while Shadow DOM input is focused must re-open #multipad-autofill-host'
   );
+});
+
+test('content.js blocks synthetic page JS keydown/focus events from triggering password/TOTP fill', () => {
+  const dom = createMockDom();
+  const form = new dom.MockElement('form');
+  const userInput = new dom.MockHTMLInputElement('input', { type: 'text', name: 'username' });
+  const passInput = new dom.MockHTMLInputElement('input', { type: 'password', name: 'password' });
+  form.appendChild(userInput);
+  form.appendChild(passInput);
+  dom.body.appendChild(form);
+  dom.load();
+
+  // Synthetic focus from page JS must not open dropdown
+  passInput.dispatchEvent({ type: 'focus', isTrusted: false });
+  assert.equal(dom.documentMock.getElementById('multipad-autofill-host'), null);
+
+  // Open dropdown via trusted user focus
+  passInput.dispatchEvent({ type: 'focus', isTrusted: true });
+  assert.ok(dom.documentMock.getElementById('multipad-autofill-host'));
+
+  // Malicious page JS attempts synthetic ArrowDown + Enter to exfiltrate credentials
+  passInput.dispatchEvent({ type: 'keydown', key: 'ArrowDown', isTrusted: false, preventDefault() {} });
+  passInput.dispatchEvent({ type: 'keydown', key: 'Enter', isTrusted: false, preventDefault() {} });
+  assert.equal(passInput.value, '', 'Untrusted keydown must NEVER fill password');
+  assert.equal(dom.clipboardWrites.length, 0, 'Untrusted keydown must NEVER copy TOTP');
+});
+
+test('content.js FILL_GENERATED_PASSWORD refuses to write password into username/email input when no password field exists', () => {
+  const dom = createMockDom();
+  const form = new dom.MockElement('form');
+  const emailInput = new dom.MockHTMLInputElement('input', { type: 'email', name: 'email' });
+  form.appendChild(emailInput);
+  dom.body.appendChild(form);
+  dom.documentMock.activeElement = emailInput;
+  dom.load();
+
+  let response = null;
+  dom.runtimeListeners[0](
+    { action: 'FILL_GENERATED_PASSWORD', password: 'GeneratedSuperSecret!99' },
+    {},
+    (res) => {
+      response = res;
+    }
+  );
+  assert.equal(response.success, false);
+  assert.equal(emailInput.value, '', 'Password must NEVER be written into email/username field');
 });

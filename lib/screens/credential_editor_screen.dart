@@ -21,15 +21,18 @@ import '../widgets/folder_selector.dart';
 import '../widgets/password_generator_dialog.dart';
 import '../widgets/qr_scanner_dialog.dart';
 import '../widgets/revision_history_sheet.dart';
+import 'secret_editor_screen.dart';
 
 class CredentialEditorScreen extends StatefulWidget {
   final VaultItem? initialItem;
   final String? initialFolderId;
+  final VaultItemType initialType;
 
   const CredentialEditorScreen({
     super.key,
     this.initialItem,
     this.initialFolderId,
+    this.initialType = VaultItemType.credential,
   });
 
   @override
@@ -45,6 +48,43 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
   late TextEditingController _notesController;
   late TextEditingController _tagInputController;
   late TextEditingController _customDaysController;
+
+  // Bank Account controllers
+  late TextEditingController _bankNameController;
+  late TextEditingController _bankHolderController;
+  late TextEditingController _bankIbanController;
+  late TextEditingController _bankBicController;
+  late TextEditingController _bankAccountNumberController;
+  late TextEditingController _bankRoutingController;
+  bool _obscureBankAccountNumber = true;
+
+  // Server / SSH controllers
+  late TextEditingController _serverHostController;
+  late TextEditingController _serverPortController;
+  late TextEditingController _serverUsernameController;
+  late TextEditingController _serverPasswordController;
+  late MaskedSecretEditingController _serverKeyController;
+  bool _obscureServerPassword = true;
+  bool _obscureServerKey = true;
+
+  // Database controllers
+  late TextEditingController _dbTypeController;
+  late TextEditingController _dbHostController;
+  late TextEditingController _dbPortController;
+  late TextEditingController _dbNameController;
+  late TextEditingController _dbUserController;
+  late TextEditingController _dbPasswordController;
+  bool _obscureDbPassword = true;
+
+  // Crypto Wallet controllers
+  late TextEditingController _cryptoNetworkController;
+  late TextEditingController _cryptoAddressController;
+  late MaskedSecretEditingController _cryptoSeedController;
+  bool _obscureCryptoSeed = true;
+
+  VaultItemType get _effectiveType =>
+      widget.initialItem?.type ?? widget.initialType;
+  bool get _isStandardCredential => _effectiveType == VaultItemType.credential;
 
   late List<String> _tags;
   late List<CustomField> _customFields;
@@ -68,12 +108,71 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
   late String _originalTitle;
   late String _originalUsername;
   late String _initialPassword;
+  late String _originalWebsite;
   late String _originalTotp;
+  late String _originalNotes;
   late String? _originalFolderId;
   late int _originalReminderMode;
   late String _originalCustomDays;
   DateTime? _originalReminderDate;
+  late String _originalSpecialSnapshot;
+  late String _originalMetaSnapshot;
   StreamSubscription<int>? _totpTickerSub;
+
+  String _computeMetaSnapshot() {
+    final fieldsSig = _customFields
+        .map((f) => '${f.id}\u0001${f.label}\u0001${f.value}\u0001${f.type.name}\u0001${f.isHidden}')
+        .join('\u0002');
+    final passkeysSig = _passkeys
+        .map((p) => '${p.id}\u0001${p.credentialId}\u0001${p.rpId}\u0001${p.userName}')
+        .join('\u0002');
+    return [
+      _tags.join('\u0001'),
+      fieldsSig,
+      passkeysSig,
+      _isFavorite ? '1' : '0',
+      _isPinned ? '1' : '0',
+    ].join('\u0000');
+  }
+
+  String _computeSpecialSnapshot() {
+    switch (_effectiveType) {
+      case VaultItemType.bankAccount:
+        return [
+          _bankNameController.text,
+          _bankHolderController.text,
+          _bankIbanController.text,
+          _bankBicController.text,
+          _bankAccountNumberController.text,
+          _bankRoutingController.text,
+        ].join('\u0000');
+      case VaultItemType.server:
+        return [
+          _serverHostController.text,
+          _serverPortController.text,
+          _serverUsernameController.text,
+          _serverPasswordController.text,
+          _serverKeyController.text,
+        ].join('\u0000');
+      case VaultItemType.database:
+        return [
+          _dbTypeController.text,
+          _dbHostController.text,
+          _dbPortController.text,
+          _dbNameController.text,
+          _dbUserController.text,
+          _dbPasswordController.text,
+        ].join('\u0000');
+      case VaultItemType.cryptoWallet:
+        return [
+          _cryptoNetworkController.text,
+          _cryptoAddressController.text,
+          _cryptoSeedController.text,
+        ].join('\u0000');
+      default:
+        return '';
+    }
+  }
 
   @override
   void initState() {
@@ -82,15 +181,59 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
     _originalTitle = item?.title ?? '';
     _originalUsername = item?.username ?? '';
     _initialPassword = item?.password ?? '';
+    _originalWebsite = item?.website ?? '';
+    _originalNotes = item?.content ?? '';
 
     _titleController = TextEditingController(text: _originalTitle);
     _usernameController = TextEditingController(text: _originalUsername);
     _passwordController = TextEditingController(text: _initialPassword);
-    _websiteController = TextEditingController(text: item?.website ?? '');
+    _websiteController = TextEditingController(text: _originalWebsite);
     _totpController = TextEditingController(text: item?.totpSecret ?? '');
     _originalTotp = _totpController.text;
-    _notesController = TextEditingController(text: item?.content ?? '');
+    _notesController = TextEditingController(text: _originalNotes);
     _tagInputController = TextEditingController();
+
+    _bankNameController = TextEditingController(text: item?.bankName ?? '');
+    _bankHolderController = TextEditingController(text: item?.bankAccountHolder ?? '');
+    _bankIbanController = TextEditingController(text: item?.bankIban ?? '');
+    _bankBicController = TextEditingController(text: item?.bankBicSwift ?? '');
+    _bankAccountNumberController =
+        TextEditingController(text: item?.bankAccountNumber ?? '');
+    _bankRoutingController =
+        TextEditingController(text: item?.bankRoutingNumber ?? '');
+
+    _serverHostController = TextEditingController(text: item?.serverHost ?? '');
+    _serverPortController = TextEditingController(
+      text: item != null
+          ? item.serverPort
+          : (_effectiveType == VaultItemType.server ? '22' : ''),
+    );
+    _serverUsernameController =
+        TextEditingController(text: item?.serverUsername ?? '');
+    _serverPasswordController =
+        TextEditingController(text: item?.serverPassword ?? '');
+    _serverKeyController = MaskedSecretEditingController(
+      text: item?.serverKey ?? '',
+      obscured: _obscureServerKey,
+    );
+
+    _dbTypeController = TextEditingController(text: item?.databaseType ?? '');
+    _dbHostController = TextEditingController(text: item?.databaseHost ?? '');
+    _dbPortController = TextEditingController(text: item?.databasePort ?? '');
+    _dbNameController = TextEditingController(text: item?.databaseName ?? '');
+    _dbUserController = TextEditingController(text: item?.databaseUser ?? '');
+    _dbPasswordController =
+        TextEditingController(text: item?.databasePassword ?? '');
+
+    _cryptoNetworkController =
+        TextEditingController(text: item?.cryptoNetwork ?? '');
+    _cryptoAddressController =
+        TextEditingController(text: item?.cryptoWalletAddress ?? '');
+    _cryptoSeedController = MaskedSecretEditingController(
+      text: item?.cryptoSeedPhrase ?? '',
+      obscured: _obscureCryptoSeed,
+    );
+    _originalSpecialSnapshot = _computeSpecialSnapshot();
 
     _tags = List<String>.from(item?.tags ?? const []);
     _customFields = List<CustomField>.from(item?.customFields ?? const []);
@@ -101,6 +244,7 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
 
     _isFavorite = item?.isFavorite ?? false;
     _isPinned = item?.isPinned ?? false;
+    _originalMetaSnapshot = _computeMetaSnapshot();
     _showTotpField = _totpController.text.trim().isNotEmpty;
     _passwordLastModified = item?.passwordLastModified;
     _selectedReminderDate = item?.customReminderDate;
@@ -127,6 +271,45 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
 
     _totpController.addListener(_syncTotpTickerSubscription);
     _syncTotpTickerSubscription();
+    for (final ctrl in [
+      _titleController,
+      _usernameController,
+      _passwordController,
+      _websiteController,
+      _totpController,
+      _notesController,
+      _bankNameController,
+      _bankHolderController,
+      _bankIbanController,
+      _bankBicController,
+      _bankAccountNumberController,
+      _bankRoutingController,
+      _serverHostController,
+      _serverPortController,
+      _serverUsernameController,
+      _serverPasswordController,
+      _serverKeyController,
+      _dbTypeController,
+      _dbHostController,
+      _dbPortController,
+      _dbNameController,
+      _dbUserController,
+      _dbPasswordController,
+      _cryptoNetworkController,
+      _cryptoAddressController,
+      _cryptoSeedController,
+    ]) {
+      ctrl.addListener(_syncDirtyState);
+    }
+  }
+
+  bool _lastDirtyState = false;
+
+  void _syncDirtyState() {
+    final dirty = _hasUnsavedChanges;
+    if (dirty != _lastDirtyState && mounted) {
+      setState(() => _lastDirtyState = dirty);
+    }
   }
 
   void _syncTotpTickerSubscription() {
@@ -156,6 +339,26 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
     _notesController.dispose();
     _tagInputController.dispose();
     _customDaysController.dispose();
+    _bankNameController.dispose();
+    _bankHolderController.dispose();
+    _bankIbanController.dispose();
+    _bankBicController.dispose();
+    _bankAccountNumberController.dispose();
+    _bankRoutingController.dispose();
+    _serverHostController.dispose();
+    _serverPortController.dispose();
+    _serverUsernameController.dispose();
+    _serverPasswordController.dispose();
+    _serverKeyController.dispose();
+    _dbTypeController.dispose();
+    _dbHostController.dispose();
+    _dbPortController.dispose();
+    _dbNameController.dispose();
+    _dbUserController.dispose();
+    _dbPasswordController.dispose();
+    _cryptoNetworkController.dispose();
+    _cryptoAddressController.dispose();
+    _cryptoSeedController.dispose();
     super.dispose();
   }
 
@@ -174,12 +377,15 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
       _titleController.text != _originalTitle ||
       _usernameController.text != _originalUsername ||
       _passwordController.text != _initialPassword ||
+      _websiteController.text != _originalWebsite ||
       _totpController.text != _originalTotp ||
+      _notesController.text != _originalNotes ||
       _folderId != _originalFolderId ||
       _reminderMode != _originalReminderMode ||
       _customDaysController.text != _originalCustomDays ||
       _selectedReminderDate != _originalReminderDate ||
-      _passkeys.length != (widget.initialItem?.passkeys.length ?? 0);
+      _computeSpecialSnapshot() != _originalSpecialSnapshot ||
+      _computeMetaSnapshot() != _originalMetaSnapshot;
 
   Future<void> _copyField(String value, String label) async {
     final timeout = context.read<SettingsProvider>().clipboardTimeoutSeconds;
@@ -543,13 +749,113 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
     }
   }
 
+  VaultItem _createBaseItem(VaultProvider vault) {
+    switch (_effectiveType) {
+      case VaultItemType.bankAccount:
+        return vault.createNewBankAccount(folderId: _folderId);
+      case VaultItemType.server:
+        return vault.createNewServer(folderId: _folderId);
+      case VaultItemType.database:
+        return vault.createNewDatabase(folderId: _folderId);
+      case VaultItemType.cryptoWallet:
+        return vault.createNewCryptoWallet(folderId: _folderId);
+      default:
+        return vault.createNewCredential(folderId: _folderId);
+    }
+  }
+
+  String _defaultTitleForType() {
+    switch (_effectiveType) {
+      case VaultItemType.bankAccount:
+        return _bankNameController.text.trim().isNotEmpty
+            ? _bankNameController.text.trim()
+            : 'Banka Hesabı';
+      case VaultItemType.server:
+        return _serverHostController.text.trim().isNotEmpty
+            ? _serverHostController.text.trim()
+            : 'Sunucu (SSH)';
+      case VaultItemType.database:
+        return _dbNameController.text.trim().isNotEmpty
+            ? _dbNameController.text.trim()
+            : (_dbHostController.text.trim().isNotEmpty
+                ? _dbHostController.text.trim()
+                : 'Veritabanı');
+      case VaultItemType.cryptoWallet:
+        return _cryptoNetworkController.text.trim().isNotEmpty
+            ? _cryptoNetworkController.text.trim()
+            : 'Kripto Cüzdan';
+      default:
+        return _passkeys.isNotEmpty && _passkeys.first.rpId.isNotEmpty
+            ? _passkeys.first.rpId
+            : 'Adsız Hesap';
+    }
+  }
+
+  bool _isFormCompletelyEmpty() {
+    if (_titleController.text.trim().isNotEmpty ||
+        _notesController.text.trim().isNotEmpty) {
+      return false;
+    }
+    switch (_effectiveType) {
+      case VaultItemType.bankAccount:
+        return _bankNameController.text.trim().isEmpty &&
+            _bankHolderController.text.trim().isEmpty &&
+            _bankIbanController.text.trim().isEmpty &&
+            _bankBicController.text.trim().isEmpty &&
+            _bankAccountNumberController.text.trim().isEmpty &&
+            _bankRoutingController.text.trim().isEmpty;
+      case VaultItemType.server:
+        return _serverHostController.text.trim().isEmpty &&
+            _serverUsernameController.text.trim().isEmpty &&
+            _serverPasswordController.text.isEmpty &&
+            _serverKeyController.text.trim().isEmpty;
+      case VaultItemType.database:
+        return _dbTypeController.text.trim().isEmpty &&
+            _dbHostController.text.trim().isEmpty &&
+            _dbNameController.text.trim().isEmpty &&
+            _dbUserController.text.trim().isEmpty &&
+            _dbPasswordController.text.isEmpty;
+      case VaultItemType.cryptoWallet:
+        return _cryptoNetworkController.text.trim().isEmpty &&
+            _cryptoAddressController.text.trim().isEmpty &&
+            _cryptoSeedController.text.trim().isEmpty;
+      default:
+        return _usernameController.text.isEmpty &&
+            _passwordController.text.isEmpty &&
+            _totpController.text.trim().isEmpty &&
+            _passkeys.isEmpty;
+    }
+  }
+
+  String _editorScreenTitle(AppLocalizations l10n) {
+    final isNew = widget.initialItem == null;
+    switch (_effectiveType) {
+      case VaultItemType.bankAccount:
+        return isNew
+            ? l10n.tr('Yeni Banka Hesabı', 'New Bank Account')
+            : l10n.tr('Banka Hesabını Düzenle', 'Edit Bank Account');
+      case VaultItemType.server:
+        return isNew
+            ? l10n.tr('Yeni Sunucu / SSH', 'New Server / SSH')
+            : l10n.tr('Sunucuyu Düzenle', 'Edit Server');
+      case VaultItemType.database:
+        return isNew
+            ? l10n.tr('Yeni Veritabanı', 'New Database')
+            : l10n.tr('Veritabanını Düzenle', 'Edit Database');
+      case VaultItemType.cryptoWallet:
+        return isNew
+            ? l10n.tr('Yeni Kripto Cüzdan', 'New Crypto Wallet')
+            : l10n.tr('Kripto Cüzdanı Düzenle', 'Edit Crypto Wallet');
+      default:
+        return isNew
+            ? l10n.tr('Yeni Hesap', 'New Login')
+            : l10n.tr('Hesabı Düzenle', 'Edit Login');
+    }
+  }
+
   Future<void> _saveCredential() async {
     final title = _titleController.text.trim();
-    if (title.isEmpty &&
-        _usernameController.text.isEmpty &&
-        _passwordController.text.isEmpty &&
-        _totpController.text.trim().isEmpty &&
-        _passkeys.isEmpty) {
+    if (_isFormCompletelyEmpty()) {
       Navigator.pop(context);
       return;
     }
@@ -587,11 +893,9 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
       customDays = -1;
     }
 
-    final fallbackTitle = _passkeys.isNotEmpty && _passkeys.first.rpId.isNotEmpty
-        ? _passkeys.first.rpId
-        : 'Adsız Hesap';
+    final fallbackTitle = _defaultTitleForType();
 
-    final updatedItem = (widget.initialItem ?? vault.createNewCredential())
+    final updatedItem = (widget.initialItem ?? _createBaseItem(vault))
         .copyWith(
           title: title.isEmpty ? fallbackTitle : title,
           username: _usernameController.text.trim(),
@@ -600,6 +904,26 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
           totpSecret: _totpController.text.trim(),
           passkeys: _passkeys,
           content: _notesController.text.trim(),
+          bankName: _bankNameController.text.trim(),
+          bankAccountHolder: _bankHolderController.text.trim(),
+          bankIban: _bankIbanController.text.trim(),
+          bankBicSwift: _bankBicController.text.trim(),
+          bankAccountNumber: _bankAccountNumberController.text.trim(),
+          bankRoutingNumber: _bankRoutingController.text.trim(),
+          serverHost: _serverHostController.text.trim(),
+          serverPort: _serverPortController.text.trim(),
+          serverUsername: _serverUsernameController.text.trim(),
+          serverPassword: _serverPasswordController.text,
+          serverKey: _serverKeyController.text.trim(),
+          databaseType: _dbTypeController.text.trim(),
+          databaseHost: _dbHostController.text.trim(),
+          databasePort: _dbPortController.text.trim(),
+          databaseName: _dbNameController.text.trim(),
+          databaseUser: _dbUserController.text.trim(),
+          databasePassword: _dbPasswordController.text,
+          cryptoNetwork: _cryptoNetworkController.text.trim(),
+          cryptoWalletAddress: _cryptoAddressController.text.trim(),
+          cryptoSeedPhrase: _cryptoSeedController.text.trim(),
           folderId: _folderId,
           clearFolderId: _folderId == null,
           tags: _tags,
@@ -620,11 +944,16 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
     _originalTitle = _titleController.text;
     _originalUsername = _usernameController.text;
     _initialPassword = _passwordController.text;
+    _originalWebsite = _websiteController.text;
     _originalTotp = _totpController.text;
+    _originalNotes = _notesController.text;
     _originalFolderId = _folderId;
     _originalReminderMode = _reminderMode;
     _originalCustomDays = _customDaysController.text;
     _originalReminderDate = _selectedReminderDate;
+    _originalSpecialSnapshot = _computeSpecialSnapshot();
+    _originalMetaSnapshot = _computeMetaSnapshot();
+    _lastDirtyState = false;
 
     if (mounted) {
       setState(() => _isSaving = false);
@@ -712,9 +1041,7 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
           leadingWidth: isCompactBar ? 38 : null,
           titleSpacing: isCompactBar ? 2 : null,
           title: Text(
-            widget.initialItem == null
-                ? l10n.tr('Yeni Hesap', 'New Login')
-                : l10n.tr('Hesabı Düzenle', 'Edit Login'),
+            _editorScreenTitle(l10n),
             overflow: TextOverflow.ellipsis,
           ),
           actions: [
@@ -745,48 +1072,50 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                   );
                 },
               ),
-            IconButton(
-              key: const Key('cred_action_2fa'),
-              style: actionStyle,
-              iconSize: actionIconSize,
-              icon: const Icon(Icons.qr_code_2_rounded),
-              color: hasTotpActive ? theme.colorScheme.primary : null,
-              tooltip: l10n.tr('2FA Ekle', 'Add 2FA'),
-              onPressed: () {
-                if (!_showTotpField) {
-                  setState(() => _showTotpField = true);
-                } else if (_totpController.text.trim().isEmpty) {
-                  setState(() => _showTotpField = false);
-                } else {
-                  _scanTotpQr();
-                }
-              },
-            ),
-            IconButton(
-              key: const Key('cred_action_passkey'),
-              style: actionStyle,
-              iconSize: actionIconSize,
-              icon: const Icon(Icons.fingerprint),
-              color: _passkeys.isNotEmpty ? Colors.purpleAccent : null,
-              tooltip: l10n.addPasskey,
-              onPressed: _showAddPasskeyDialog,
-            ),
-            IconButton(
-              key: const Key('cred_action_reminder'),
-              style: actionStyle,
-              iconSize: actionIconSize,
-              icon: Icon(
-                _hasActiveReminder
-                    ? Icons.notifications_active
-                    : Icons.notifications_none_outlined,
+            if (_isStandardCredential) ...[
+              IconButton(
+                key: const Key('cred_action_2fa'),
+                style: actionStyle,
+                iconSize: actionIconSize,
+                icon: const Icon(Icons.qr_code_2_rounded),
+                color: hasTotpActive ? theme.colorScheme.primary : null,
+                tooltip: l10n.tr('2FA Ekle', 'Add 2FA'),
+                onPressed: () {
+                  if (!_showTotpField) {
+                    setState(() => _showTotpField = true);
+                  } else if (_totpController.text.trim().isEmpty) {
+                    setState(() => _showTotpField = false);
+                  } else {
+                    _scanTotpQr();
+                  }
+                },
               ),
-              color: _hasActiveReminder ? Colors.amber : null,
-              tooltip: l10n.tr(
-                'Şifre Yenileme Hatırlatıcısı',
-                'Password Renewal Reminder',
+              IconButton(
+                key: const Key('cred_action_passkey'),
+                style: actionStyle,
+                iconSize: actionIconSize,
+                icon: const Icon(Icons.fingerprint),
+                color: _passkeys.isNotEmpty ? Colors.purpleAccent : null,
+                tooltip: l10n.addPasskey,
+                onPressed: _showAddPasskeyDialog,
               ),
-              onPressed: () => _showReminderDialog(auth),
-            ),
+              IconButton(
+                key: const Key('cred_action_reminder'),
+                style: actionStyle,
+                iconSize: actionIconSize,
+                icon: Icon(
+                  _hasActiveReminder
+                      ? Icons.notifications_active
+                      : Icons.notifications_none_outlined,
+                ),
+                color: _hasActiveReminder ? Colors.amber : null,
+                tooltip: l10n.tr(
+                  'Şifre Yenileme Hatırlatıcısı',
+                  'Password Renewal Reminder',
+                ),
+                onPressed: () => _showReminderDialog(auth),
+              ),
+            ],
             IconButton(
               style: actionStyle,
               iconSize: actionIconSize,
@@ -840,25 +1169,518 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                   selectedFolderId: _folderId,
                   onChanged: (v) => setState(() => _folderId = v),
                 ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: _usernameController,
-                  decoration: InputDecoration(
-                    labelText: l10n.tr('Kullanıcı Adı', 'Username'),
-                    prefixIcon: const Icon(Icons.person_outline),
-                    suffixIcon: IconButton(
-                      icon: const Icon(Icons.copy),
-                      onPressed: () {
-                        if (_usernameController.text.isNotEmpty) {
-                          _copyField(
-                            _usernameController.text,
-                            l10n.tr('Kullanıcı adı', 'Username'),
-                          );
-                        }
-                      },
+                if (_effectiveType == VaultItemType.bankAccount) ...[
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('bank_name_field'),
+                    controller: _bankNameController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Banka Adı', 'Bank Name'),
+                      prefixIcon: const Icon(Icons.account_balance_outlined),
                     ),
                   ),
-                ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('bank_holder_field'),
+                    controller: _bankHolderController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Hesap Sahibi', 'Account Holder'),
+                      prefixIcon: const Icon(Icons.person_outline),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('bank_iban_field'),
+                    controller: _bankIbanController,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      labelText: 'IBAN',
+                      prefixIcon: const Icon(Icons.numbers),
+                      helperText: _bankIbanController.text.trim().isEmpty
+                          ? null
+                          : (IbanValidator.isValid(_bankIbanController.text)
+                              ? l10n.tr('Geçerli IBAN (ISO 7064)', 'Valid IBAN (ISO 7064)')
+                              : l10n.tr('IBAN biçimi doğrulanamadı', 'IBAN checksum invalid')),
+                      suffixIcon: IconButton(
+                        icon: const Icon(Icons.copy),
+                        onPressed: () {
+                          if (_bankIbanController.text.trim().isNotEmpty) {
+                            _copyField(_bankIbanController.text.trim(), 'IBAN');
+                          }
+                        },
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('bank_bic_field'),
+                    controller: _bankBicController,
+                    decoration: const InputDecoration(
+                      labelText: 'BIC / SWIFT',
+                      prefixIcon: Icon(Icons.public),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('bank_account_number_field'),
+                    controller: _bankAccountNumberController,
+                    obscureText: _obscureBankAccountNumber,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Hesap Numarası', 'Account Number'),
+                      prefixIcon: const Icon(Icons.tag),
+                      suffixIcon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            icon: Icon(
+                              _obscureBankAccountNumber
+                                  ? Icons.visibility
+                                  : Icons.visibility_off,
+                            ),
+                            onPressed: () => setState(
+                              () => _obscureBankAccountNumber = !_obscureBankAccountNumber,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.copy),
+                            onPressed: () {
+                              if (_bankAccountNumberController.text.trim().isNotEmpty) {
+                                _copyField(
+                                  _bankAccountNumberController.text.trim(),
+                                  l10n.tr('Hesap Numarası', 'Account Number'),
+                                );
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('bank_routing_field'),
+                    controller: _bankRoutingController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Şube / Yönlendirme Kodu', 'Routing / Branch Code'),
+                      prefixIcon: const Icon(Icons.alt_route),
+                    ),
+                  ),
+                ] else if (_effectiveType == VaultItemType.server) ...[
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: TextField(
+                          key: const Key('server_host_field'),
+                          controller: _serverHostController,
+                          decoration: InputDecoration(
+                            labelText: l10n.tr('Sunucu Adresi / Host', 'Server Host'),
+                            prefixIcon: const Icon(Icons.dns_outlined),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: TextField(
+                          key: const Key('server_port_field'),
+                          controller: _serverPortController,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: 'Port',
+                            hintText: '22',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('server_username_field'),
+                    controller: _serverUsernameController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('SSH Kullanıcı Adı', 'SSH Username'),
+                      prefixIcon: const Icon(Icons.person_outline),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('server_password_field'),
+                    controller: _serverPasswordController,
+                    obscureText: _obscureServerPassword,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('SSH Parolası', 'SSH Password'),
+                      prefixIcon: const Icon(Icons.lock_outline),
+                      suffixIcon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            icon: Icon(
+                              _obscureServerPassword
+                                  ? Icons.visibility
+                                  : Icons.visibility_off,
+                            ),
+                            onPressed: () => setState(
+                              () => _obscureServerPassword = !_obscureServerPassword,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.auto_fix_high),
+                            tooltip: l10n.tr('Güçlü Şifre Oluştur', 'Generate Password'),
+                            onPressed: () async {
+                              final gen = await PasswordGeneratorDialog.show(context);
+                              if (gen != null && gen.isNotEmpty) {
+                                setState(() => _serverPasswordController.text = gen);
+                              }
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.copy),
+                            onPressed: () {
+                              if (_serverPasswordController.text.isNotEmpty) {
+                                _copyField(
+                                  _serverPasswordController.text,
+                                  l10n.tr('SSH Parolası', 'SSH Password'),
+                                );
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Actions(
+                    actions: <Type, Action<Intent>>{
+                      if (_obscureServerKey)
+                        CopySelectionTextIntent: DoNothingAction(),
+                    },
+                    child: ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _serverKeyController,
+                      builder: (ctx, val, child) => Semantics(
+                        obscured: _obscureServerKey,
+                        excludeSemantics: _obscureServerKey,
+                        label: l10n.tr('SSH Özel Anahtarı', 'SSH Private Key'),
+                        value: _obscureServerKey
+                            ? MaskedSecretEditingController.maskPreservingNewlines(
+                                val.text,
+                              )
+                            : null,
+                        child: child,
+                      ),
+                      child: TextField(
+                        key: const Key('server_key_field'),
+                        controller: _serverKeyController,
+                        maxLines: 5,
+                        minLines: 2,
+                        obscureText: false,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        enableIMEPersonalizedLearning: false,
+                        spellCheckConfiguration:
+                            const SpellCheckConfiguration.disabled(),
+                        keyboardType: _obscureServerKey
+                            ? TextInputType.visiblePassword
+                            : TextInputType.multiline,
+                        textInputAction: TextInputAction.newline,
+                        contextMenuBuilder: (ctx, editableTextState) {
+                          final items = editableTextState.contextMenuButtonItems;
+                          const allowedWhenMasked = <ContextMenuButtonType>{
+                            ContextMenuButtonType.paste,
+                            ContextMenuButtonType.selectAll,
+                            ContextMenuButtonType.delete,
+                          };
+                          final filtered = _obscureServerKey
+                              ? items
+                                  .where((i) => allowedWhenMasked.contains(i.type))
+                                  .toList()
+                              : items;
+                          return AdaptiveTextSelectionToolbar.buttonItems(
+                            anchors: editableTextState.contextMenuAnchors,
+                            buttonItems: filtered,
+                          );
+                        },
+                        style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                        decoration: InputDecoration(
+                          labelText: l10n.tr('SSH Özel Anahtarı', 'SSH Private Key'),
+                          alignLabelWithHint: true,
+                          suffixIcon: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                icon: Icon(
+                                  _obscureServerKey
+                                      ? Icons.visibility
+                                      : Icons.visibility_off,
+                                ),
+                                onPressed: () => setState(() {
+                                  _obscureServerKey = !_obscureServerKey;
+                                  _serverKeyController.obscured = _obscureServerKey;
+                                }),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.copy),
+                                onPressed: () {
+                                  if (_serverKeyController.text.isNotEmpty) {
+                                    _copyField(
+                                      _serverKeyController.text,
+                                      l10n.tr('SSH Özel Anahtarı', 'SSH Private Key'),
+                                    );
+                                  }
+                                },
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ] else if (_effectiveType == VaultItemType.database) ...[
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('db_type_field'),
+                    controller: _dbTypeController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Veritabanı Türü', 'Database Engine'),
+                      hintText: 'PostgreSQL, MySQL, MongoDB, Redis...',
+                      prefixIcon: const Icon(Icons.storage_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: TextField(
+                          key: const Key('db_host_field'),
+                          controller: _dbHostController,
+                          decoration: InputDecoration(
+                            labelText: l10n.tr('Sunucu / Host', 'Host'),
+                            prefixIcon: const Icon(Icons.dns_outlined),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: TextField(
+                          key: const Key('db_port_field'),
+                          controller: _dbPortController,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: 'Port',
+                            hintText: '5432',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('db_name_field'),
+                    controller: _dbNameController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Veritabanı Adı', 'Database Name'),
+                      prefixIcon: const Icon(Icons.dataset_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('db_user_field'),
+                    controller: _dbUserController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Kullanıcı Adı', 'Database User'),
+                      prefixIcon: const Icon(Icons.person_outline),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('db_password_field'),
+                    controller: _dbPasswordController,
+                    obscureText: _obscureDbPassword,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Veritabanı Şifresi', 'Database Password'),
+                      prefixIcon: const Icon(Icons.lock_outline),
+                      suffixIcon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            icon: Icon(
+                              _obscureDbPassword
+                                  ? Icons.visibility
+                                  : Icons.visibility_off,
+                            ),
+                            onPressed: () => setState(
+                              () => _obscureDbPassword = !_obscureDbPassword,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.auto_fix_high),
+                            tooltip: l10n.tr('Güçlü Şifre Oluştur', 'Generate Password'),
+                            onPressed: () async {
+                              final gen = await PasswordGeneratorDialog.show(context);
+                              if (gen != null && gen.isNotEmpty) {
+                                setState(() => _dbPasswordController.text = gen);
+                              }
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.copy),
+                            onPressed: () {
+                              if (_dbPasswordController.text.isNotEmpty) {
+                                _copyField(
+                                  _dbPasswordController.text,
+                                  l10n.tr('Veritabanı Şifresi', 'Database Password'),
+                                );
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ] else if (_effectiveType == VaultItemType.cryptoWallet) ...[
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('crypto_network_field'),
+                    controller: _cryptoNetworkController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Ağ / Blockchain', 'Network / Blockchain'),
+                      hintText: 'Ethereum, Bitcoin, Solana...',
+                      prefixIcon: const Icon(Icons.currency_bitcoin_rounded),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('crypto_address_field'),
+                    controller: _cryptoAddressController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Cüzdan Adresi', 'Wallet Address'),
+                      prefixIcon: const Icon(Icons.account_balance_wallet_outlined),
+                      suffixIcon: IconButton(
+                        icon: const Icon(Icons.copy),
+                        onPressed: () {
+                          if (_cryptoAddressController.text.trim().isNotEmpty) {
+                            _copyField(
+                              _cryptoAddressController.text.trim(),
+                              l10n.tr('Cüzdan Adresi', 'Wallet Address'),
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Actions(
+                    actions: <Type, Action<Intent>>{
+                      if (_obscureCryptoSeed)
+                        CopySelectionTextIntent: DoNothingAction(),
+                    },
+                    child: ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _cryptoSeedController,
+                      builder: (ctx, val, child) => Semantics(
+                        obscured: _obscureCryptoSeed,
+                        excludeSemantics: _obscureCryptoSeed,
+                        label: l10n.tr(
+                          'Kurtarma İfadesi (Seed Phrase)',
+                          'Recovery Seed Phrase',
+                        ),
+                        value: _obscureCryptoSeed
+                            ? MaskedSecretEditingController.maskPreservingNewlines(
+                                val.text,
+                              )
+                            : null,
+                        child: child,
+                      ),
+                      child: TextField(
+                        key: const Key('crypto_seed_field'),
+                        controller: _cryptoSeedController,
+                        maxLines: 4,
+                        minLines: 2,
+                        obscureText: false,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        enableIMEPersonalizedLearning: false,
+                        spellCheckConfiguration:
+                            const SpellCheckConfiguration.disabled(),
+                        keyboardType: _obscureCryptoSeed
+                            ? TextInputType.visiblePassword
+                            : TextInputType.multiline,
+                        textInputAction: TextInputAction.newline,
+                        contextMenuBuilder: (ctx, editableTextState) {
+                          final items = editableTextState.contextMenuButtonItems;
+                          const allowedWhenMasked = <ContextMenuButtonType>{
+                            ContextMenuButtonType.paste,
+                            ContextMenuButtonType.selectAll,
+                            ContextMenuButtonType.delete,
+                          };
+                          final filtered = _obscureCryptoSeed
+                              ? items
+                                  .where((i) => allowedWhenMasked.contains(i.type))
+                                  .toList()
+                              : items;
+                          return AdaptiveTextSelectionToolbar.buttonItems(
+                            anchors: editableTextState.contextMenuAnchors,
+                            buttonItems: filtered,
+                          );
+                        },
+                        style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                        decoration: InputDecoration(
+                          labelText: l10n.tr(
+                            'Kurtarma İfadesi (Seed Phrase)',
+                            'Recovery Seed Phrase',
+                          ),
+                          alignLabelWithHint: true,
+                          suffixIcon: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                icon: Icon(
+                                  _obscureCryptoSeed
+                                      ? Icons.visibility
+                                      : Icons.visibility_off,
+                                ),
+                                onPressed: () => setState(() {
+                                  _obscureCryptoSeed = !_obscureCryptoSeed;
+                                  _cryptoSeedController.obscured = _obscureCryptoSeed;
+                                }),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.copy),
+                                onPressed: () {
+                                  if (_cryptoSeedController.text.isNotEmpty) {
+                                    _copyField(
+                                      _cryptoSeedController.text,
+                                      'Seed Phrase',
+                                    );
+                                  }
+                                },
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ] else ...[
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: _usernameController,
+                    decoration: InputDecoration(
+                      labelText: l10n.tr('Kullanıcı Adı', 'Username'),
+                      prefixIcon: const Icon(Icons.person_outline),
+                      suffixIcon: IconButton(
+                        icon: const Icon(Icons.copy),
+                        onPressed: () {
+                          if (_usernameController.text.isNotEmpty) {
+                            _copyField(
+                              _usernameController.text,
+                              l10n.tr('Kullanıcı adı', 'Username'),
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                  ),
                 const SizedBox(height: 16),
                 TextField(
                   controller: _passwordController,
@@ -1155,6 +1977,7 @@ class _CredentialEditorScreenState extends State<CredentialEditorScreen> {
                       ],
                     ),
                   ),
+                ],
                 ],
                 const SizedBox(height: 16),
                 Wrap(

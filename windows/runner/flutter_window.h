@@ -31,6 +31,8 @@ class FlutterWindow : public Win32Window {
  private:
   void SetupNativeMethodChannel();
   bool CopyConfidentialToClipboard(const std::string& utf8_text);
+  bool ClearConfidentialClipboardIfUnchanged();
+  bool SetDisplayCaptureProtection(bool enabled);
   void SyncDesktopShell(bool tray_enabled, bool hotkey_enabled);
   void EnsureTrayIcon();
   void RemoveTrayIcon();
@@ -52,6 +54,7 @@ class FlutterWindow : public Win32Window {
   bool explicit_quit_ = false;
   std::optional<bool> last_is_maximized_;
   std::optional<bool> last_is_visible_;
+  std::optional<DWORD> last_copied_clipboard_seq_;
   HWND hotkey_hwnd_ = nullptr;
   NOTIFYICONDATAW tray_icon_{};
 };

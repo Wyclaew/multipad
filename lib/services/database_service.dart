@@ -270,10 +270,18 @@ class DatabaseService {
           }
         }
       } catch (_) {}
-      try {
-        final prefs = prefsOverride ?? await SharedPreferences.getInstance();
-        await prefs.setBool(AppConstants.keyMacOsDbMigrated, true);
-      } catch (_) {}
+      // Only mark migrated on permanent macOS TCC denial (EPERM / Operation not permitted)
+      // so we don't trigger repeated TCC prompts on every launch. Transient I/O or mid-copy
+      // errors intentionally stay unmarked so migration cleanly retries on the next launch.
+      final isTccPermissionDenied = e is FileSystemException &&
+          (e.osError?.errorCode == 1 ||
+              e.message.toLowerCase().contains('operation not permitted'));
+      if (isTccPermissionDenied) {
+        try {
+          final prefs = prefsOverride ?? await SharedPreferences.getInstance();
+          await prefs.setBool(AppConstants.keyMacOsDbMigrated, true);
+        } catch (_) {}
+      }
       return false;
     }
   }

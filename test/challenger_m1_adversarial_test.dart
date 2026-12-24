@@ -575,24 +575,23 @@ void main() {
       expect(find.text('127.0.0.1:48292'), findsOneWidget);
       expect(find.text('Durduruldu'), findsOneWidget);
 
-      // 2. PIN should display fallback PIN
+      // 2. PIN must NOT display a hardcoded fallback PIN (e.g. 849201) when bridge is missing
       expect(find.byKey(const ValueKey('bridge_pairing_pin_text')), findsOneWidget);
-      expect(find.text('8 4 9 2 0 1'), findsOneWidget);
+      expect(find.text('------'), findsOneWidget);
+      expect(find.text('8 4 9 2 0 1'), findsNothing);
 
       // 3. Tapping "Yeni PIN Üret" when bridge == null must not crash
       final regenBtn = find.byKey(const ValueKey('btn_regenerate_pairing_pin'));
       expect(regenBtn, findsOneWidget);
       await tester.tap(regenBtn);
       await tester.pumpAndSettle();
-      // Should remain '8 4 9 2 0 1' without throwing
-      expect(find.text('8 4 9 2 0 1'), findsOneWidget);
+      expect(find.text('------'), findsOneWidget);
 
-      // 4. Tapping "PIN'i Kopyala" when bridge == null must copy fallback PIN and show SnackBar
+      // 4. "PIN'i Kopyala" must be disabled when bridge == null (never copy a fake PIN)
       final copyBtn = find.byKey(const ValueKey('btn_copy_pairing_pin'));
       expect(copyBtn, findsOneWidget);
-      await tester.tap(copyBtn);
-      await tester.pumpAndSettle();
-      expect(find.textContaining('kopyalandı'), findsOneWidget);
+      final copyWidget = tester.widget<ButtonStyleButton>(copyBtn);
+      expect(copyWidget.onPressed, isNull);
     });
 
     testWidgets('active bridge updates pairing PIN and status reactively', (tester) async {

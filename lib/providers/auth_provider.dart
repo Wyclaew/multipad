@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto_pkg;
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/widgets.dart';
@@ -13,6 +14,7 @@ import '../main.dart' show rootNavigatorKey;
 import '../models/connected_device.dart';
 import '../services/biometric_service.dart';
 import '../services/brand_icon_service.dart';
+import '../services/browser_bridge_service.dart';
 import '../services/crypto_service.dart';
 import '../services/native_bridge_service.dart';
 import '../services/offline_storage_service.dart';
@@ -20,6 +22,7 @@ import '../services/pairing_service.dart';
 import '../services/security_log_service.dart';
 import '../services/supabase_service.dart';
 import '../services/totp_ticker_service.dart';
+import '../widgets/password_generator_dialog.dart';
 
 enum VaultLockStatus {
   needsSetup,
@@ -51,6 +54,7 @@ class AuthProvider with ChangeNotifier {
             const FlutterSecureStorage(
               aOptions: AndroidOptions(encryptedSharedPreferences: true),
               mOptions: MacOsOptions(useDataProtectionKeyChain: false),
+              wOptions: WindowsOptions(useBackwardCompatibility: true),
             ),
         _navigatorKey = navigatorKey;
 
@@ -62,6 +66,7 @@ class AuthProvider with ChangeNotifier {
   bool _isBiometricEnabled = false;
   bool _biometricDisabledDueToFailures = false;
   bool _isQuickPinEnabled = false;
+  bool _isLegacyQuickPin = false;
   bool _isDuressEnabled = false;
   bool _isDuressMode = false;
   bool _preferArgon2id = true;
@@ -102,12 +107,13 @@ class AuthProvider with ChangeNotifier {
       !_biometricDisabledDueToFailures &&
       remainingLockout == Duration.zero;
   bool get isQuickPinEnabled => _isQuickPinEnabled;
+  bool get isLegacyQuickPin => _isLegacyQuickPin;
   bool get isDuressEnabled => _isDuressEnabled;
   bool get isDuressMode => _isDuressMode;
   bool get preferArgon2id => _preferArgon2id;
   bool get isArgon2idActive =>
       _currentSalt != null && CryptoService.isArgon2idSalt(_currentSalt!);
-  bool get hasVerifiedMfa => _hasVerifiedMfa;
+  bool get hasVerifiedMfa => !_isDuressMode && _hasVerifiedMfa;
   DateTime? get twoFactorLastVerified => _twoFactorLastVerified;
   int get twoFactorRepromptDays => _twoFactorRepromptDays;
   int get globalPasswordExpiryDays => _globalPasswordExpiryDays;
@@ -169,7 +175,8 @@ class AuthProvider with ChangeNotifier {
   /// Registers or refreshes the current device session in `public.user_devices`.
   Future<void> registerCurrentDeviceSession({bool force = false}) async {
     if (_isDisposed || _isDuressMode) return;
-    if (!_supabaseService.hasActiveSession) {
+    if (!_supabaseService.hasActiveSession ||
+        _supabaseService.requiresMfaVerification()) {
       return;
     }
     final now = DateTime.now().toUtc();
@@ -211,7 +218,8 @@ class AuthProvider with ChangeNotifier {
     if (_isRevocationSignOutInFlight) {
       return true;
     }
-    if (!_supabaseService.hasActiveSession) {
+    if (!_supabaseService.hasActiveSession ||
+        _supabaseService.requiresMfaVerification()) {
       return false;
     }
     try {
@@ -229,7 +237,7 @@ class AuthProvider with ChangeNotifier {
 
   /// Invoked when Realtime or sync detects that this device's session was revoked.
   Future<void> handleRemoteDeviceRevocation() async {
-    if (_isDisposed || _isRevocationSignOutInFlight) return;
+    if (_isDisposed || _isDuressMode || _isRevocationSignOutInFlight) return;
     _isRevocationSignOutInFlight = true;
     try {
       await _securityLogService.logEvent(
@@ -251,6 +259,9 @@ class AuthProvider with ChangeNotifier {
   /// Loads active connected devices for the current cloud account.
   Future<({List<ConnectedDevice> devices, bool tableUnavailable})>
       fetchConnectedDevices() async {
+    if (_isDuressMode) {
+      return (devices: const <ConnectedDevice>[], tableUnavailable: false);
+    }
     final currentId = await getOrCreateLocalDeviceId();
     // Always verify revocation BEFORE heartbeating/registering so a remotely
     // revoked device never refreshes or attempts to resurrect its row.
@@ -279,6 +290,11 @@ class AuthProvider with ChangeNotifier {
   /// Revokes a single connected device session by [targetDeviceId].
   Future<bool> revokeSpecificDevice(String targetDeviceId) async {
     _errorMessage = null;
+    if (_isDuressMode) {
+      _errorMessage = 'Bulut oturumu aktif değil.';
+      notifyListeners();
+      return false;
+    }
     try {
       final currentId = await getOrCreateLocalDeviceId();
       final ok = await _supabaseService.revokeDeviceSession(targetDeviceId);
@@ -315,7 +331,9 @@ class AuthProvider with ChangeNotifier {
     if (!_isTwoFactorSignatureValid) return true; // Tampered signature forces 2FA re-prompt
     final currentTime = now ?? DateTime.now().toUtc();
     final difference = currentTime.difference(_twoFactorLastVerified!);
-    if (difference.isNegative) return false; // Clock skew protection
+    if (difference.isNegative) {
+      return difference.abs() > const Duration(minutes: 5);
+    }
     return difference >= Duration(days: days);
   }
 
@@ -545,6 +563,94 @@ class AuthProvider with ChangeNotifier {
     super.dispose();
   }
 
+  /// Persists local MFA enrollment status (in SharedPreferences + HMAC-signed in SecureStorage)
+  /// so cold-start Biometric/Quick PIN and offline unlock cannot bypass 2FA.
+  Future<void> _persistLocalMfaEnabled(bool enabled) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(AppConstants.keyMfaEnabledLocal, enabled);
+      final hmacKey = await _getOrCreateMfaIntegrityKey();
+      final email = _currentUserEmail ?? '';
+      final flag = enabled ? '1' : '0';
+      final sig = CryptoService.hmacSha256Base64(
+        hmacKey,
+        'multipad:mfa_enabled:v1:$flag:$email',
+      );
+      await _writeSecureFresh(
+        key: AppConstants.keyMfaEnabledLocalSig,
+        value: 'v1:$flag:$sig',
+      );
+    } catch (e) {
+      debugPrint('_persistLocalMfaEnabled notice: $e');
+    }
+  }
+
+  /// Loads and verifies persisted local MFA enrollment status.
+  /// Fails closed (`true`) if an existing MFA flag/signature was tampered with.
+  Future<bool> _loadVerifiedLocalMfaEnabled(SharedPreferences prefs) async {
+    final prefsFlag = prefs.getBool(AppConstants.keyMfaEnabledLocal);
+    String? signedRaw;
+    try {
+      signedRaw = await _secureStorage.read(
+        key: AppConstants.keyMfaEnabledLocalSig,
+      );
+    } catch (_) {
+      // If prefs explicitly knows MFA is enabled, fail closed; otherwise preserve non-MFA resilience.
+      return prefsFlag == true;
+    }
+
+    if (signedRaw == null || signedRaw.isEmpty) {
+      return prefsFlag == true;
+    }
+
+    final parts = signedRaw.split(':');
+    if (parts.length != 3 || parts[0] != 'v1' || (parts[1] != '0' && parts[1] != '1')) {
+      _isTwoFactorSignatureValid = false;
+      _twoFactorLastVerified = null;
+      return true;
+    }
+
+    try {
+      final hmacKey = await _getOrCreateMfaIntegrityKey();
+      final email = _currentUserEmail ?? '';
+      final expectedSig = CryptoService.hmacSha256Base64(
+        hmacKey,
+        'multipad:mfa_enabled:v1:${parts[1]}:$email',
+      );
+      if (!CryptoService.constantTimeStringEquals(parts[2], expectedSig)) {
+        _isTwoFactorSignatureValid = false;
+        _twoFactorLastVerified = null;
+        return true;
+      }
+    } catch (_) {
+      _isTwoFactorSignatureValid = false;
+      _twoFactorLastVerified = null;
+      return true;
+    }
+
+    final signedEnabled = parts[1] == '1';
+    if (signedEnabled && prefsFlag != true) {
+      // Attacker tried to flip prefs MFA flag to false
+      _isTwoFactorSignatureValid = false;
+      _twoFactorLastVerified = null;
+      await prefs.setBool(AppConstants.keyMfaEnabledLocal, true);
+    }
+    return signedEnabled || (prefsFlag == true);
+  }
+
+  Future<void> _saveLocalMasterKeyVerifier(
+    SharedPreferences prefs,
+    List<int> key,
+  ) async {
+    final verifier = _cryptoService.deriveMasterKeyVerifier(key);
+    await prefs.setString(AppConstants.keyLocalMasterKeyVerifier, verifier);
+  }
+
+  void _transitionToUnlocked() {
+    _status = VaultLockStatus.unlocked;
+    TotpTickerService.instance.resume();
+  }
+
   Future<void> _loadSecurityPreferences(SharedPreferences prefs) async {
     _currentUserEmail = prefs.getString(AppConstants.keyCachedEmail);
     _currentSalt = prefs.getString(AppConstants.keyMasterSalt);
@@ -552,6 +658,9 @@ class AuthProvider with ChangeNotifier {
         prefs.getInt(AppConstants.keyGlobalPasswordExpiryDays) ?? 90;
     _preferArgon2id = prefs.getBool(AppConstants.keyPreferArgon2id) ?? true;
     _isQuickPinEnabled = prefs.getBool(AppConstants.keyQuickPinEnabled) ?? false;
+    final quickPinSalt = prefs.getString(AppConstants.keyQuickPinSalt);
+    _isLegacyQuickPin = _isQuickPinEnabled &&
+        (quickPinSalt == null || !CryptoService.isArgon2idPinSalt(quickPinSalt));
     _isDuressEnabled = prefs.getBool(AppConstants.keyDuressEnabled) ?? false;
     final lockoutIso = prefs.getString(AppConstants.keyLockoutUntilIso);
     _lockoutUntil = lockoutIso != null ? DateTime.tryParse(lockoutIso) : null;
@@ -563,16 +672,22 @@ class AuthProvider with ChangeNotifier {
       _securityLogService.getFailedAttempts(),
       _securityLogService.isBiometricTemporarilyDisabled(),
       verifyTwoFactorTimestampIntegrity(),
+      _loadVerifiedLocalMfaEnabled(prefs),
     ]);
     _failedAttempts = securityChecks[0] as int;
     _biometricDisabledDueToFailures = securityChecks[1] as bool;
     final isSignatureValid = securityChecks[2] as bool;
+    final persistedMfaEnabled = securityChecks[3] as bool;
     if (!isSignatureValid) {
       _twoFactorLastVerified = null;
+    }
+    if (persistedMfaEnabled) {
+      _hasVerifiedMfa = true;
     }
   }
 
   Future<void> refreshSecurityState() async {
+    if (_isDuressMode) return;
     final prefs = await SharedPreferences.getInstance();
     await _loadSecurityPreferences(prefs);
     if (!_isDisposed) {
@@ -652,19 +767,24 @@ class AuthProvider with ChangeNotifier {
   }
 
   Future<void> refreshMfaStatus() async {
-    if (!SupabaseService.isInitialized || SupabaseService.currentUser == null) {
-      _hasVerifiedMfa = false;
+    if (_isDuressMode) {
+      return;
+    }
+    if (!_supabaseService.hasActiveSession) {
+      // Preserve locally persisted MFA requirement when offline/uninitialized
       return;
     }
     try {
       final factors = await _supabaseService.listTotpFactors();
-      _hasVerifiedMfa = factors.isNotEmpty;
+      _hasVerifiedMfa = factors.any((f) => f.status == FactorStatus.verified);
+      await _persistLocalMfaEnabled(_hasVerifiedMfa);
     } catch (_) {
-      _hasVerifiedMfa = false;
+      // Do NOT downgrade _hasVerifiedMfa on transient network/RPC errors
     }
   }
 
   Future<void> setGlobalPasswordExpiryDays(int days) async {
+    if (_isDuressMode) return;
     _globalPasswordExpiryDays = days;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(AppConstants.keyGlobalPasswordExpiryDays, days);
@@ -672,6 +792,7 @@ class AuthProvider with ChangeNotifier {
   }
 
   Future<void> setPreferArgon2id(bool prefer) async {
+    if (_isDuressMode) return;
     _preferArgon2id = prefer;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(AppConstants.keyPreferArgon2id, prefer);
@@ -680,6 +801,12 @@ class AuthProvider with ChangeNotifier {
 
   Future<bool> configureSupabase(String url, String anonKey) async {
     _errorMessage = null;
+    if (_isDuressMode) {
+      _errorMessage =
+          'Supabase bağlantısı başarısız oldu. URL ve API Anahtarını kontrol edin.';
+      notifyListeners();
+      return false;
+    }
     final success = await SupabaseService.initialize(
       customUrl: url,
       customAnonKey: anonKey,
@@ -705,9 +832,13 @@ class AuthProvider with ChangeNotifier {
     String? accountEmail,
   }) async {
     _errorMessage = null;
-    if (!isUnlocked || _masterKey == null || _isDuressMode) {
-      _errorMessage =
-          _isDuressMode ? 'Bu işlem mevcut modda kullanılamaz.' : 'Önce kasanın kilidini açın.';
+    if (_isDuressMode) {
+      _errorMessage = 'Bulut sunucusuna bağlanılamadı.';
+      notifyListeners();
+      return false;
+    }
+    if (!isUnlocked || _masterKey == null) {
+      _errorMessage = 'Önce kasanın kilidini açın.';
       notifyListeners();
       return false;
     }
@@ -760,6 +891,15 @@ class AuthProvider with ChangeNotifier {
     await prefs.setString(AppConstants.keyCachedEmail, email);
     _currentUserEmail = email;
     await refreshMfaStatus();
+    if (_supabaseService.requiresMfaVerification()) {
+      _hasVerifiedMfa = true;
+      await _persistLocalMfaEnabled(true);
+      final nav = _navigatorKey ?? rootNavigatorKey;
+      nav.currentState?.popUntil((route) => route.isFirst);
+      _status = VaultLockStatus.mfaRequired;
+      notifyListeners();
+      return true;
+    }
     unawaited(registerCurrentDeviceSession(force: true));
     notifyListeners();
     return true;
@@ -823,6 +963,7 @@ class AuthProvider with ChangeNotifier {
 
       await prefs.setString(AppConstants.keyMasterSalt, salt);
       await prefs.setString(AppConstants.keyCachedEmail, cleanEmail);
+      await _saveLocalMasterKeyVerifier(prefs, derivedKey);
       await _securityLogService.resetFailedAttempts();
       await _loadSecurityPreferences(prefs);
 
@@ -832,7 +973,7 @@ class AuthProvider with ChangeNotifier {
       _currentSalt = salt;
       _masterKey = derivedKey;
       _isDuressMode = false;
-      _status = VaultLockStatus.unlocked;
+      _transitionToUnlocked();
       await _securityLogService.logEvent(
         SecurityEventType.unlockSuccess,
         'Yeni hesap ve kasa oluşturuldu (${CryptoService.isArgon2idSalt(salt) ? "Argon2id" : "PBKDF2"}).',
@@ -848,22 +989,57 @@ class AuthProvider with ChangeNotifier {
   }
 
   Future<bool> _verifyLocalMasterKeyAgainstStoredItems(List<int> key) async {
+    final prefs = await SharedPreferences.getInstance();
+    final storedVerifier = prefs.getString(AppConstants.keyLocalMasterKeyVerifier);
+    if (storedVerifier != null && storedVerifier.isNotEmpty) {
+      final candidateVerifier = _cryptoService.deriveMasterKeyVerifier(key);
+      return CryptoService.constantTimeStringEquals(
+        candidateVerifier,
+        storedVerifier,
+      );
+    }
+
     final localRows = await OfflineStorageService.loadLocalItems();
     if (localRows.isEmpty) {
       return true;
     }
     for (final row in localRows) {
+      final isDeleted = row['is_deleted'] == true || row['is_deleted'] == 1;
+      if (isDeleted) continue;
       final ciphertext = row['encrypted_payload'] as String?;
       final iv = row['iv'] as String?;
       final mac = row['mac'] as String?;
-      if (ciphertext != null && iv != null && mac != null) {
+      final id = row['id'] as String?;
+      final itemType = row['item_type'] as String? ?? 'note';
+      if (ciphertext != null &&
+          ciphertext.isNotEmpty &&
+          iv != null &&
+          iv.isNotEmpty &&
+          mac != null &&
+          mac.isNotEmpty) {
         try {
+          if (id != null && id.isNotEmpty) {
+            try {
+              await _cryptoService.decryptData(
+                ciphertextBase64: ciphertext,
+                ivBase64: iv,
+                macBase64: mac,
+                masterKey: key,
+                aad: CryptoService.vaultItemAad(id, itemType),
+              );
+              await _saveLocalMasterKeyVerifier(prefs, key);
+              return true;
+            } catch (_) {
+              // Fall back to legacy no-AAD row verification
+            }
+          }
           await _cryptoService.decryptData(
             ciphertextBase64: ciphertext,
             ivBase64: iv,
             macBase64: mac,
             masterKey: key,
           );
+          await _saveLocalMasterKeyVerifier(prefs, key);
           return true;
         } catch (_) {
           return false;
@@ -908,10 +1084,17 @@ class AuthProvider with ChangeNotifier {
         )) {
           _sessionEpoch++;
           CryptoService.wipe(_masterKey);
+          PasswordGeneratorDialog.clearHistory();
+          unawaited(NativeBridgeService.clearPendingAutofillQueue());
+          unawaited(NativeBridgeService.clearAutofillIndex());
+          // Terminate any active local cloud session so duress mode is fully isolated from real cloud account.
+          try {
+            await _supabaseService.signOut(scope: SignOutScope.local);
+          } catch (_) {}
           _currentUserEmail = cleanEmail;
           _masterKey = candidateDuressKey;
           _isDuressMode = true;
-          _status = VaultLockStatus.unlocked;
+          _transitionToUnlocked();
           await _securityLogService.logEvent(
             SecurityEventType.duressUnlocked,
             'Panik/Sahte kasa parolası ile oturum açıldı.',
@@ -920,6 +1103,7 @@ class AuthProvider with ChangeNotifier {
           notifyListeners();
           return true;
         }
+        CryptoService.wipe(candidateDuressKey);
       }
 
       // Ensure background Supabase init settles before login looks up salt or signs in
@@ -1009,6 +1193,7 @@ class AuthProvider with ChangeNotifier {
 
       await prefs.setString(AppConstants.keyMasterSalt, salt);
       await prefs.setString(AppConstants.keyCachedEmail, cleanEmail);
+      await _saveLocalMasterKeyVerifier(prefs, derivedKey);
       await _securityLogService.resetFailedAttempts();
       await _loadSecurityPreferences(prefs);
 
@@ -1019,16 +1204,20 @@ class AuthProvider with ChangeNotifier {
       _masterKey = derivedKey;
       _isDuressMode = false;
 
-      if (onlineReachable &&
-          _supabaseService.requiresMfaVerification() &&
-          isTwoFactorPromptDue()) {
+      if (onlineReachable) {
+        await refreshMfaStatus();
+      }
+      final mfaRequiredOnline =
+          (onlineReachable || _supabaseService.hasActiveSession) &&
+          _supabaseService.requiresMfaVerification();
+      final mfaRequiredPeriodic = _hasVerifiedMfa && isTwoFactorPromptDue();
+
+      if (mfaRequiredOnline || mfaRequiredPeriodic) {
         _hasVerifiedMfa = true;
+        await _persistLocalMfaEnabled(true);
         _status = VaultLockStatus.mfaRequired;
       } else {
-        if (onlineReachable) {
-          await refreshMfaStatus();
-        }
-        _status = VaultLockStatus.unlocked;
+        _transitionToUnlocked();
         await _securityLogService.logEvent(
           SecurityEventType.unlockSuccess,
           'Ana parola ile kasa açıldı.',
@@ -1062,21 +1251,53 @@ class AuthProvider with ChangeNotifier {
         notifyListeners();
         return false;
       }
+      if (!_supabaseService.hasActiveSession) {
+        final prefs = await SharedPreferences.getInstance();
+        await _ensureCloudInitializedIfConfigured(prefs);
+        if (SupabaseService.isInitialized &&
+            !_supabaseService.hasActiveSession &&
+            _masterKey != null &&
+            _currentUserEmail != null &&
+            _currentUserEmail!.isNotEmpty) {
+          try {
+            await _supabaseService.signIn(
+              email: _currentUserEmail!,
+              authPassword: _cryptoService.deriveAuthPassword(_masterKey!),
+            );
+          } catch (_) {}
+        }
+      }
+      if (!_supabaseService.hasActiveSession) {
+        _errorMessage =
+            '2FA doğrulaması için aktif bulut bağlantısı gereklidir. İnternet bağlantınızı kontrol edin.';
+        notifyListeners();
+        return false;
+      }
       final factors = await _supabaseService.listTotpFactors();
-      if (factors.isEmpty) {
-        _status = VaultLockStatus.unlocked;
+      final verifiedFactors = factors
+          .where((f) => f.status == FactorStatus.verified)
+          .toList();
+      if (verifiedFactors.isEmpty) {
+        _hasVerifiedMfa = false;
+        await _persistLocalMfaEnabled(false);
+        _transitionToUnlocked();
+        unawaited(
+          registerCurrentDeviceSession(force: true)
+              .then((_) => checkCurrentDeviceRevocation()),
+        );
         notifyListeners();
         return true;
       }
       await _supabaseService.verifyTotpMfa(
-        factorId: factors.first.id,
+        factorId: verifiedFactors.first.id,
         code: cleanCode,
       );
       await _securityLogService.resetFailedAttempts();
       await saveTwoFactorVerification(DateTime.now().toUtc());
 
       _hasVerifiedMfa = true;
-      _status = VaultLockStatus.unlocked;
+      await _persistLocalMfaEnabled(true);
+      _transitionToUnlocked();
       await _securityLogService.logEvent(
         SecurityEventType.unlockSuccess,
         '2FA TOTP doğrulaması ile kasa açıldı.',
@@ -1106,7 +1327,10 @@ class AuthProvider with ChangeNotifier {
     _masterKey = null;
     _isDuressMode = false;
     _lastDeviceRegisterAt = null;
+    PasswordGeneratorDialog.clearHistory();
+    unawaited(NativeBridgeService.clearPendingAutofillQueue());
     BrandIconService.instance.clearMemoryCache();
+    TotpTickerService.instance.pause();
     _status = VaultLockStatus.lockedWithPass;
     notifyListeners();
   }
@@ -1114,6 +1338,9 @@ class AuthProvider with ChangeNotifier {
   Future<AuthMFAEnrollResponse> startTotpMfaEnrollment({
     String friendlyName = 'MultiPad Authenticator',
   }) async {
+    if (_isDuressMode) {
+      throw Exception('Bulut oturumu aktif değil.');
+    }
     return await _supabaseService.enrollTotpMfa(friendlyName: friendlyName);
   }
 
@@ -1122,6 +1349,11 @@ class AuthProvider with ChangeNotifier {
     required String code,
   }) async {
     _errorMessage = null;
+    if (_isDuressMode) {
+      _errorMessage = 'Bulut oturumu aktif değil.';
+      notifyListeners();
+      return false;
+    }
     try {
       final cleanCode = code.replaceAll(RegExp(r'\s+'), '');
       await _supabaseService.verifyTotpMfa(
@@ -1129,6 +1361,7 @@ class AuthProvider with ChangeNotifier {
         code: cleanCode,
       );
       await refreshMfaStatus();
+      await saveTwoFactorVerification(DateTime.now().toUtc());
       await _securityLogService.logEvent(
         SecurityEventType.mfaChanged,
         'Hesap seviyesi TOTP 2FA aktifleştirildi.',
@@ -1144,6 +1377,11 @@ class AuthProvider with ChangeNotifier {
 
   Future<bool> disableMfa(String factorId) async {
     _errorMessage = null;
+    if (_isDuressMode) {
+      _errorMessage = 'Bulut oturumu aktif değil.';
+      notifyListeners();
+      return false;
+    }
     try {
       await _supabaseService.unenrollMfa(factorId);
       await refreshMfaStatus();
@@ -1162,11 +1400,17 @@ class AuthProvider with ChangeNotifier {
   }
 
   Future<List<Factor>> listAllMfaFactors() async {
+    if (_isDuressMode) return [];
     return await _supabaseService.listAllMfaFactors();
   }
 
   Future<bool> signOutOtherDevices() async {
     _errorMessage = null;
+    if (_isDuressMode) {
+      _errorMessage = 'Bulut oturumu aktif değil.';
+      notifyListeners();
+      return false;
+    }
     try {
       final currentId = await getOrCreateLocalDeviceId();
       await _supabaseService.markOtherDevicesRevoked(currentId);
@@ -1186,66 +1430,179 @@ class AuthProvider with ChangeNotifier {
 
   // --- Quick PIN ---
 
+  Future<Uint8List> _getOrCreateQuickPinPepper() async {
+    try {
+      final existingB64 = await _secureStorage.read(
+        key: AppConstants.keyQuickPinDevicePepper,
+      );
+      if (existingB64 != null && existingB64.isNotEmpty) {
+        final decoded = base64Decode(existingB64);
+        if (decoded.length >= 32) {
+          return Uint8List.fromList(decoded);
+        }
+      }
+    } catch (_) {}
+
+    final pepper = _cryptoService.generateRandomBytes(32);
+    await _writeSecureFresh(
+      key: AppConstants.keyQuickPinDevicePepper,
+      value: base64Encode(pepper),
+    );
+    return pepper;
+  }
+
+  Future<void> _saveSignedQuickPinFailCount(
+    SharedPreferences prefs,
+    int count,
+  ) async {
+    await prefs.setInt(AppConstants.keyQuickPinFailedAttempts, count);
+    try {
+      final hmacKey = await _getOrCreateMfaIntegrityKey();
+      final sig = CryptoService.hmacSha256Base64(
+        hmacKey,
+        'multipad:quick_pin_fails:v1:$count',
+      );
+      await _writeSecureFresh(
+        key: AppConstants.keyQuickPinFailedAttemptsSig,
+        value: 'v1:$count:$sig',
+      );
+    } catch (_) {}
+  }
+
+  /// Returns verified failed attempt count, or `-1` if tampering / storage read failure is detected.
+  Future<int> _readVerifiedQuickPinFailCount(
+    SharedPreferences prefs, {
+    required bool isV2Pin,
+  }) async {
+    final prefsCount = prefs.getInt(AppConstants.keyQuickPinFailedAttempts) ?? 0;
+    String? signedRaw;
+    try {
+      signedRaw = await _secureStorage.read(
+        key: AppConstants.keyQuickPinFailedAttemptsSig,
+      );
+    } catch (_) {
+      // Fail closed on secure storage read errors
+      return -1;
+    }
+    if (signedRaw == null || signedRaw.isEmpty) {
+      // v2 Argon2id PINs ALWAYS write a signed counter; absence means tampering -> fail closed.
+      if (isV2Pin || prefsCount > 0) {
+        return -1;
+      }
+      return prefsCount;
+    }
+
+    final parts = signedRaw.split(':');
+    if (parts.length != 3 || parts[0] != 'v1') {
+      return -1;
+    }
+    final signedCount = int.tryParse(parts[1]);
+    if (signedCount == null || signedCount < 0) {
+      return -1;
+    }
+
+    try {
+      final hmacKey = await _getOrCreateMfaIntegrityKey();
+      final expectedSig = CryptoService.hmacSha256Base64(
+        hmacKey,
+        'multipad:quick_pin_fails:v1:$signedCount',
+      );
+      if (!CryptoService.constantTimeStringEquals(parts[2], expectedSig)) {
+        return -1;
+      }
+    } catch (_) {
+      return -1;
+    }
+
+    // Detect attacker resetting/lowering the SharedPreferences counter
+    if (signedCount > 0 && prefsCount < signedCount) {
+      return -1;
+    }
+    return signedCount;
+  }
+
   Future<bool> enableQuickPin(String pin) async {
     _errorMessage = null;
-    if (!isUnlocked || _masterKey == null || _isDuressMode) {
-      _errorMessage = 'Önce gerçek kasanızı açın.';
+    if (_isDuressMode) {
+      _errorMessage = 'Hızlı PIN şu anda kaydedilemedi.';
+      notifyListeners();
+      return false;
+    }
+    if (!isUnlocked || _masterKey == null) {
+      _errorMessage = 'Önce kasanın kilidini açın.';
       notifyListeners();
       return false;
     }
     final cleanPin = pin.trim();
-    if (!RegExp(r'^\d{4,12}$').hasMatch(cleanPin)) {
-      _errorMessage = 'PIN 4 ile 12 arasında rakamdan oluşmalıdır.';
+    if (!RegExp(r'^\d{6,12}$').hasMatch(cleanPin)) {
+      _errorMessage = 'PIN 6 ile 12 arasında rakamdan oluşmalıdır.';
       notifyListeners();
       return false;
     }
 
+    Uint8List? pepper;
+    Uint8List? wrappingKey;
     try {
-      final saltBytes = _cryptoService.generateRandomBytes(16);
-      final saltB64 = base64Encode(saltBytes);
-      final wrappingKey = await _cryptoService.derivePinWrappingKey(
+      final saltSpec = _cryptoService.generateQuickPinArgon2idSalt();
+      pepper = await _getOrCreateQuickPinPepper();
+      wrappingKey = await _cryptoService.derivePinWrappingKeyV2(
         cleanPin,
-        saltB64,
+        saltSpec,
+        pepper,
       );
-      try {
-        final wrapped = await _cryptoService.encryptData(
-          base64Encode(_masterKey!),
-          wrappingKey,
-        );
-        final wrappedJson = jsonEncode(wrapped);
-        await _writeSecureFresh(
-          key: AppConstants.keyQuickPinWrappedMasterKey,
-          value: wrappedJson,
-        );
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(AppConstants.keyQuickPinSalt, saltB64);
-        await prefs.setBool(AppConstants.keyQuickPinEnabled, true);
-        await prefs.setInt(AppConstants.keyQuickPinFailedAttempts, 0);
-        _isQuickPinEnabled = true;
-        notifyListeners();
-        return true;
-      } finally {
-        CryptoService.wipe(wrappingKey);
-      }
+      final wrapped = await _cryptoService.encryptData(
+        base64Encode(_masterKey!),
+        wrappingKey,
+        aad: utf8.encode('multipad:quick_pin:v2:$saltSpec'),
+      );
+      final wrappedJson = jsonEncode(wrapped);
+      await _writeSecureFresh(
+        key: AppConstants.keyQuickPinWrappedMasterKey,
+        value: wrappedJson,
+      );
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(AppConstants.keyQuickPinSalt, saltSpec);
+      await prefs.setBool(AppConstants.keyQuickPinEnabled, true);
+      await _saveSignedQuickPinFailCount(prefs, 0);
+      _isQuickPinEnabled = true;
+      _isLegacyQuickPin = false;
+      notifyListeners();
+      return true;
     } catch (e) {
       _errorMessage = 'Hızlı PIN ayarlanamadı: $e';
       notifyListeners();
       return false;
+    } finally {
+      CryptoService.wipe(pepper);
+      CryptoService.wipe(wrappingKey);
     }
   }
 
-  Future<void> disableQuickPin() async {
+  Future<bool> disableQuickPin() async {
+    if (_isDuressMode) {
+      _errorMessage = 'Hızlı PIN şu anda güncellenemedi.';
+      notifyListeners();
+      return false;
+    }
     try {
       await _secureStorage.delete(key: AppConstants.keyQuickPinWrappedMasterKey);
     } catch (e) {
       debugPrint('disableQuickPin secure storage delete error: $e');
     }
+    try {
+      await _secureStorage.delete(key: AppConstants.keyQuickPinFailedAttemptsSig);
+    } catch (_) {}
+    try {
+      await _secureStorage.delete(key: AppConstants.keyQuickPinDevicePepper);
+    } catch (_) {}
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(AppConstants.keyQuickPinEnabled, false);
     await prefs.remove(AppConstants.keyQuickPinSalt);
     await prefs.setInt(AppConstants.keyQuickPinFailedAttempts, 0);
     _isQuickPinEnabled = false;
+    _isLegacyQuickPin = false;
     notifyListeners();
+    return true;
   }
 
   Future<bool> unlockWithQuickPin(String pin) async {
@@ -1275,22 +1632,69 @@ class AuthProvider with ChangeNotifier {
       return false;
     }
 
+    final isV2Pin = CryptoService.isArgon2idPinSalt(saltB64);
+    final verifiedFails = await _readVerifiedQuickPinFailCount(
+      prefs,
+      isV2Pin: isV2Pin,
+    );
+    if (verifiedFails < 0 || verifiedFails >= 3) {
+      await disableQuickPin();
+      _errorMessage =
+          'Hızlı PIN güvenlik doğrulaması başarısız oldu. Ana parolanızla giriş yapın.';
+      notifyListeners();
+      return false;
+    }
+
     List<int>? wrappingKey;
+    Uint8List? pepperBytes;
     try {
-      wrappingKey = await _cryptoService.derivePinWrappingKey(
-        pin.trim(),
-        saltB64,
-      );
+      final cleanPin = pin.trim();
       final wrapped = jsonDecode(wrappedJson) as Map<String, dynamic>;
-      final masterB64 = await _cryptoService.decryptData(
-        ciphertextBase64: wrapped['ciphertext'] as String,
-        ivBase64: wrapped['iv'] as String,
-        macBase64: wrapped['mac'] as String,
-        masterKey: wrappingKey,
-      );
+      final String masterB64;
+      if (CryptoService.isArgon2idPinSalt(saltB64)) {
+        final pepperB64 = await _secureStorage.read(
+          key: AppConstants.keyQuickPinDevicePepper,
+        );
+        if (pepperB64 == null || pepperB64.isEmpty) {
+          await disableQuickPin();
+          _errorMessage = 'Hızlı PIN cihaz anahtarı bulunamadı; ana parolanızı girin.';
+          notifyListeners();
+          return false;
+        }
+        pepperBytes = base64Decode(pepperB64);
+        if (pepperBytes.length < 16) {
+          await disableQuickPin();
+          _errorMessage = 'Hızlı PIN cihaz anahtarı geçersiz; ana parolanızı girin.';
+          notifyListeners();
+          return false;
+        }
+        wrappingKey = await _cryptoService.derivePinWrappingKeyV2(
+          cleanPin,
+          saltB64,
+          pepperBytes,
+        );
+        masterB64 = await _cryptoService.decryptData(
+          ciphertextBase64: wrapped['ciphertext'] as String,
+          ivBase64: wrapped['iv'] as String,
+          macBase64: wrapped['mac'] as String,
+          masterKey: wrappingKey,
+          aad: utf8.encode('multipad:quick_pin:v2:$saltB64'),
+        );
+      } else {
+        wrappingKey = await _cryptoService.derivePinWrappingKey(
+          cleanPin,
+          saltB64,
+        );
+        masterB64 = await _cryptoService.decryptData(
+          ciphertextBase64: wrapped['ciphertext'] as String,
+          ivBase64: wrapped['iv'] as String,
+          macBase64: wrapped['mac'] as String,
+          masterKey: wrappingKey,
+        );
+      }
       final unlockedKey = base64Decode(masterB64);
 
-      await prefs.setInt(AppConstants.keyQuickPinFailedAttempts, 0);
+      await _saveSignedQuickPinFailCount(prefs, 0);
       await _securityLogService.resetFailedAttempts();
       await _loadSecurityPreferences(prefs);
 
@@ -1301,11 +1705,13 @@ class AuthProvider with ChangeNotifier {
       _isDuressMode = false;
 
       final hasLocalVault = _currentSalt != null && _currentSalt!.isNotEmpty;
-      final mfaAlreadyRequired = SupabaseService.isInitialized &&
-          _supabaseService.requiresMfaVerification() &&
-          isTwoFactorPromptDue();
+      final mfaAlreadyRequired =
+          (SupabaseService.isInitialized || _supabaseService.hasActiveSession) &&
+          _supabaseService.requiresMfaVerification();
 
       if (mfaAlreadyRequired) {
+        _hasVerifiedMfa = true;
+        await _persistLocalMfaEnabled(true);
         _status = VaultLockStatus.mfaRequired;
         notifyListeners();
         return true;
@@ -1315,12 +1721,38 @@ class AuthProvider with ChangeNotifier {
           _hasSupabaseConfig(prefs) &&
           _currentUserEmail != null &&
           _currentUserEmail!.isNotEmpty &&
-          (!SupabaseService.isInitialized ||
-              SupabaseService.currentUser == null);
+          !_supabaseService.hasActiveSession;
       final mfaLocallyDue = _hasVerifiedMfa && isTwoFactorPromptDue();
 
+      if (mfaLocallyDue) {
+        await _ensureCloudInitializedIfConfigured(prefs);
+        if (SupabaseService.isInitialized &&
+            !_supabaseService.hasActiveSession &&
+            _currentUserEmail != null &&
+            _currentUserEmail!.isNotEmpty) {
+          try {
+            final authPass = _cryptoService.deriveAuthPassword(unlockedKey);
+            await _supabaseService.signIn(
+              email: _currentUserEmail!,
+              authPassword: authPass,
+            );
+            await refreshMfaStatus();
+          } catch (e) {
+            debugPrint('Quick PIN MFA reconnect notice: $e');
+          }
+        }
+        // Fail closed: never bypass 2FA offline when MFA is locally known to be enabled & due
+        if (!_supabaseService.hasActiveSession ||
+            _supabaseService.requiresMfaVerification() ||
+            (_hasVerifiedMfa && isTwoFactorPromptDue())) {
+          _status = VaultLockStatus.mfaRequired;
+          notifyListeners();
+          return true;
+        }
+      }
+
       if ((hasLocalVault && !mfaLocallyDue) || !needsCloudReconnect) {
-        _status = VaultLockStatus.unlocked;
+        _transitionToUnlocked();
         await _securityLogService.logEvent(
           SecurityEventType.pinUnlockSuccess,
           'Hızlı PIN ile kasa açıldı.',
@@ -1344,7 +1776,7 @@ class AuthProvider with ChangeNotifier {
       }
 
       if (SupabaseService.isInitialized &&
-          SupabaseService.currentUser == null &&
+          !_supabaseService.hasActiveSession &&
           _currentUserEmail != null &&
           _currentUserEmail!.isNotEmpty) {
         try {
@@ -1353,17 +1785,20 @@ class AuthProvider with ChangeNotifier {
             email: _currentUserEmail!,
             authPassword: authPass,
           );
+          await refreshMfaStatus();
         } catch (e) {
           debugPrint('Quick PIN silent Supabase reconnect warning: $e');
         }
       }
 
-      if (SupabaseService.isInitialized &&
-          _supabaseService.requiresMfaVerification() &&
-          isTwoFactorPromptDue()) {
+      if (((SupabaseService.isInitialized || _supabaseService.hasActiveSession) &&
+              _supabaseService.requiresMfaVerification()) ||
+          (_hasVerifiedMfa && isTwoFactorPromptDue())) {
+        _hasVerifiedMfa = true;
+        await _persistLocalMfaEnabled(true);
         _status = VaultLockStatus.mfaRequired;
       } else {
-        _status = VaultLockStatus.unlocked;
+        _transitionToUnlocked();
         await _securityLogService.logEvent(
           SecurityEventType.pinUnlockSuccess,
           'Hızlı PIN ile kasa açıldı.',
@@ -1374,9 +1809,8 @@ class AuthProvider with ChangeNotifier {
       notifyListeners();
       return true;
     } catch (_) {
-      final pinFails =
-          (prefs.getInt(AppConstants.keyQuickPinFailedAttempts) ?? 0) + 1;
-      await prefs.setInt(AppConstants.keyQuickPinFailedAttempts, pinFails);
+      final pinFails = verifiedFails + 1;
+      await _saveSignedQuickPinFailCount(prefs, pinFails);
       await _recordFailure('Hızlı PIN', 'Hatalı PIN kodu.');
       if (pinFails >= 3) {
         await disableQuickPin();
@@ -1386,6 +1820,7 @@ class AuthProvider with ChangeNotifier {
       notifyListeners();
       return false;
     } finally {
+      CryptoService.wipe(pepperBytes);
       CryptoService.wipe(wrappingKey);
     }
   }
@@ -1394,13 +1829,18 @@ class AuthProvider with ChangeNotifier {
 
   Future<bool> configureDuressPassword(String duressPassword) async {
     _errorMessage = null;
-    if (!isUnlocked || _masterKey == null || _isDuressMode) {
-      _errorMessage = 'Bu işlem için gerçek kasanızın kilidi açık olmalıdır.';
+    if (_isDuressMode) {
+      _errorMessage = 'Panik parolası şu anda kaydedilemedi.';
       notifyListeners();
       return false;
     }
-    if (duressPassword.length < 6) {
-      _errorMessage = 'Panik parolası en az 6 karakter olmalıdır.';
+    if (!isUnlocked || _masterKey == null) {
+      _errorMessage = 'Önce kasanın kilidini açın.';
+      notifyListeners();
+      return false;
+    }
+    if (duressPassword.length < 8) {
+      _errorMessage = 'Panik parolası en az 8 karakter olmalıdır.';
       notifyListeners();
       return false;
     }
@@ -1446,14 +1886,21 @@ class AuthProvider with ChangeNotifier {
     }
   }
 
-  Future<void> disableDuressPassword() async {
+  Future<bool> disableDuressPassword() async {
+    if (_isDuressMode) {
+      _errorMessage = 'İşlem şu anda tamamlanamadı.';
+      notifyListeners();
+      return false;
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(AppConstants.keyDuressEnabled, false);
     await prefs.remove(AppConstants.keyDuressSalt);
     await prefs.remove(AppConstants.keyDuressVerifier);
     await prefs.remove(AppConstants.keyDuressEncryptedItems);
+    await prefs.remove(AppConstants.keyDuressEncryptedAttachments);
     _isDuressEnabled = false;
     notifyListeners();
+    return true;
   }
 
   // --- Pairing ---
@@ -1462,7 +1909,7 @@ class AuthProvider with ChangeNotifier {
     required bool includeUnlockedKey,
   }) async {
     if (_isDuressMode) {
-      throw Exception('Mevcut modda cihaz eşleştirme yapılamaz.');
+      throw Exception('Cihaz eşleştirme şu anda başlatılamadı.');
     }
     final prefs = await SharedPreferences.getInstance();
     final salt = prefs.getString(AppConstants.keyMasterSalt) ?? '';
@@ -1489,6 +1936,11 @@ class AuthProvider with ChangeNotifier {
 
   Future<bool> completePairingSetup(PairingPayload payload) async {
     _errorMessage = null;
+    if (_isDuressMode) {
+      _errorMessage = 'Eşleştirme kurulumu şu anda uygulanamadı.';
+      notifyListeners();
+      return false;
+    }
     try {
       final prefs = await SharedPreferences.getInstance();
       final cleanEmail = payload.email.trim().toLowerCase();
@@ -1538,6 +1990,7 @@ class AuthProvider with ChangeNotifier {
       if (payload.masterKeyBase64 != null &&
           payload.masterKeyBase64!.isNotEmpty) {
         final receivedKey = base64Decode(payload.masterKeyBase64!);
+        await _saveLocalMasterKeyVerifier(prefs, receivedKey);
         _sessionEpoch++;
         CryptoService.wipe(_masterKey);
         _masterKey = receivedKey;
@@ -1550,6 +2003,7 @@ class AuthProvider with ChangeNotifier {
               email: cleanEmail,
               authPassword: authPassword,
             );
+            await refreshMfaStatus();
           } catch (signInErr) {
             debugPrint(
               'Pairing auto sign-in warning (continuing with local vault): $signInErr',
@@ -1557,12 +2011,14 @@ class AuthProvider with ChangeNotifier {
           }
         }
 
-        if (SupabaseService.isInitialized &&
-            _supabaseService.requiresMfaVerification() &&
-            isTwoFactorPromptDue()) {
+        if (((SupabaseService.isInitialized || _supabaseService.hasActiveSession) &&
+                _supabaseService.requiresMfaVerification()) ||
+            (_hasVerifiedMfa && isTwoFactorPromptDue())) {
+          _hasVerifiedMfa = true;
+          await _persistLocalMfaEnabled(true);
           _status = VaultLockStatus.mfaRequired;
         } else {
-          _status = VaultLockStatus.unlocked;
+          _transitionToUnlocked();
           await _securityLogService.logEvent(
             SecurityEventType.unlockSuccess,
             'Cihaz eşleştirme ile oturum ve kasa açıldı.',
@@ -1591,8 +2047,20 @@ class AuthProvider with ChangeNotifier {
     bool forceArgon2id = false,
   }) async {
     _errorMessage = null;
-    if (!isUnlocked || _masterKey == null || _isDuressMode) {
+    if (_isDuressMode) {
+      _errorMessage = 'Mevcut ana parolanız yanlış.';
+      notifyListeners();
+      return false;
+    }
+    if (!isUnlocked || _masterKey == null) {
       _errorMessage = 'Kasa kilidi açık değil.';
+      notifyListeners();
+      return false;
+    }
+    if (_supabaseService.hasActiveSession &&
+        _supabaseService.requiresMfaVerification()) {
+      _errorMessage =
+          'Ana parolayı değiştirmek için önce 2FA doğrulaması tamamlanmalıdır.';
       notifyListeners();
       return false;
     }
@@ -1630,25 +2098,23 @@ class AuthProvider with ChangeNotifier {
       newPassword,
       newSalt,
     );
+    final oldKeyCopy = Uint8List.fromList(_masterKey!);
+    final oldAuthPassword = _cryptoService.deriveAuthPassword(oldKeyCopy);
     final newAuthPassword = _cryptoService.deriveAuthPassword(newMasterKey);
+    var vaultReEncrypted = false;
 
     try {
       await onReEncryptVault(newMasterKey);
+      vaultReEncrypted = true;
 
-      if (SupabaseService.isInitialized && SupabaseService.currentUser != null) {
+      if (_supabaseService.hasActiveSession) {
         await _supabaseService.updateMasterSaltAndAuthPassword(
           newMasterSalt: newSalt,
           newAuthPassword: newAuthPassword,
+          previousAuthPassword: oldAuthPassword,
         );
       }
 
-      if (_isBiometricEnabled) {
-        await _biometricService.enableBiometrics(newMasterKey);
-      }
-
-      // If Quick PIN is enabled, user should re-enroll or keep synced?
-      // We can't recover the PIN without prompting, so safely disable or warn;
-      // Wait: if Quick PIN was wrapping the OLD masterKey, decrypting with OLD key won't work anyway without PIN!
       if (_isQuickPinEnabled) {
         await disableQuickPin();
       }
@@ -1657,6 +2123,23 @@ class AuthProvider with ChangeNotifier {
       _masterKey = newMasterKey;
       _currentSalt = newSalt;
       await prefs.setString(AppConstants.keyMasterSalt, newSalt);
+      await _saveLocalMasterKeyVerifier(prefs, newMasterKey);
+
+      // Re-enroll biometric key AFTER vault + cloud salt commit so a cancelled or failed
+      // hardware BiometricPrompt never rolls back vault ciphertexts into a split-brain state.
+      if (_isBiometricEnabled) {
+        try {
+          await runWithoutAutoLock(
+            () => _biometricService.enableBiometrics(newMasterKey),
+          );
+        } catch (bioErr) {
+          debugPrint('Post-password-change biometric re-enrollment failed: $bioErr');
+          try {
+            await _biometricService.disableBiometrics();
+          } catch (_) {}
+          _isBiometricEnabled = false;
+        }
+      }
 
       await _securityLogService.logEvent(
         forceArgon2id
@@ -1670,10 +2153,19 @@ class AuthProvider with ChangeNotifier {
       notifyListeners();
       return true;
     } catch (e) {
+      if (vaultReEncrypted) {
+        try {
+          await onReEncryptVault(oldKeyCopy);
+        } catch (rollbackErr) {
+          debugPrint('Vault re-encryption rollback failed: $rollbackErr');
+        }
+      }
       CryptoService.wipe(newMasterKey);
       _errorMessage = 'Şifre değiştirme hatası: $e';
       notifyListeners();
       return false;
+    } finally {
+      CryptoService.wipe(oldKeyCopy);
     }
   }
 
@@ -1681,6 +2173,11 @@ class AuthProvider with ChangeNotifier {
     required String currentPassword,
     required Future<void> Function(List<int> newMasterKey) onReEncryptVault,
   }) async {
+    if (_isDuressMode) {
+      _errorMessage = 'Mevcut ana parolanız yanlış.';
+      notifyListeners();
+      return false;
+    }
     await setPreferArgon2id(true);
     return changeMasterPassword(
       currentPassword: currentPassword,
@@ -1726,11 +2223,13 @@ class AuthProvider with ChangeNotifier {
         _isDuressMode = false;
 
         final hasLocalVault = _currentSalt != null && _currentSalt!.isNotEmpty;
-        final mfaAlreadyRequired = SupabaseService.isInitialized &&
-            _supabaseService.requiresMfaVerification() &&
-            isTwoFactorPromptDue();
+        final mfaAlreadyRequired =
+            (SupabaseService.isInitialized || _supabaseService.hasActiveSession) &&
+            _supabaseService.requiresMfaVerification();
 
         if (mfaAlreadyRequired) {
+          _hasVerifiedMfa = true;
+          await _persistLocalMfaEnabled(true);
           _status = VaultLockStatus.mfaRequired;
           notifyListeners();
           return true;
@@ -1740,13 +2239,39 @@ class AuthProvider with ChangeNotifier {
             _hasSupabaseConfig(prefs) &&
             _currentUserEmail != null &&
             _currentUserEmail!.isNotEmpty &&
-            (!SupabaseService.isInitialized ||
-                SupabaseService.currentUser == null);
+            !_supabaseService.hasActiveSession;
 
         final mfaLocallyDue = _hasVerifiedMfa && isTwoFactorPromptDue();
 
+        if (mfaLocallyDue) {
+          await _ensureCloudInitializedIfConfigured(prefs);
+          if (SupabaseService.isInitialized &&
+              !_supabaseService.hasActiveSession &&
+              _currentUserEmail != null &&
+              _currentUserEmail!.isNotEmpty) {
+            try {
+              final authPass = _cryptoService.deriveAuthPassword(retrievedKey);
+              await _supabaseService.signIn(
+                email: _currentUserEmail!,
+                authPassword: authPass,
+              );
+              await refreshMfaStatus();
+            } catch (e) {
+              debugPrint('Biometric MFA reconnect notice: $e');
+            }
+          }
+          // Fail closed: never bypass 2FA offline when MFA is locally known to be enabled & due
+          if (!_supabaseService.hasActiveSession ||
+              _supabaseService.requiresMfaVerification() ||
+              (_hasVerifiedMfa && isTwoFactorPromptDue())) {
+            _status = VaultLockStatus.mfaRequired;
+            notifyListeners();
+            return true;
+          }
+        }
+
         if ((hasLocalVault && !mfaLocallyDue) || !needsCloudReconnect) {
-          _status = VaultLockStatus.unlocked;
+          _transitionToUnlocked();
           await _securityLogService.logEvent(
             SecurityEventType.biometricSuccess,
             'Biyometrik doğrulama ile kasa açıldı.',
@@ -1770,7 +2295,7 @@ class AuthProvider with ChangeNotifier {
         }
 
         if (SupabaseService.isInitialized &&
-            SupabaseService.currentUser == null &&
+            !_supabaseService.hasActiveSession &&
             _currentUserEmail != null &&
             _currentUserEmail!.isNotEmpty) {
           try {
@@ -1779,17 +2304,20 @@ class AuthProvider with ChangeNotifier {
               email: _currentUserEmail!,
               authPassword: authPass,
             );
+            await refreshMfaStatus();
           } catch (e) {
             debugPrint('Biometric silent Supabase reconnect warning: $e');
           }
         }
 
-        if (SupabaseService.isInitialized &&
-            _supabaseService.requiresMfaVerification() &&
-            isTwoFactorPromptDue()) {
+        if (((SupabaseService.isInitialized || _supabaseService.hasActiveSession) &&
+                _supabaseService.requiresMfaVerification()) ||
+            (_hasVerifiedMfa && isTwoFactorPromptDue())) {
+          _hasVerifiedMfa = true;
+          await _persistLocalMfaEnabled(true);
           _status = VaultLockStatus.mfaRequired;
         } else {
-          _status = VaultLockStatus.unlocked;
+          _transitionToUnlocked();
           await _securityLogService.logEvent(
             SecurityEventType.biometricSuccess,
             'Biyometrik doğrulama ile kasa açıldı.',
@@ -1838,13 +2366,13 @@ class AuthProvider with ChangeNotifier {
         _sessionEpoch != sessionEpoch;
 
     try {
-      if (!SupabaseService.isInitialized) {
+      if (!SupabaseService.isInitialized && !_supabaseService.hasActiveSession) {
         final ok = await SupabaseService.initialize();
         if (!ok || isStale()) return;
       }
       if (isStale()) return;
 
-      if (SupabaseService.currentUser == null) {
+      if (!_supabaseService.hasActiveSession) {
         await _supabaseService.signIn(
           email: email,
           authPassword: authPassword,
@@ -1855,15 +2383,21 @@ class AuthProvider with ChangeNotifier {
       await refreshMfaStatus();
       if (isStale()) return;
 
-      final wasRevoked = await checkCurrentDeviceRevocation();
-      if (wasRevoked || isStale()) return;
-      unawaited(registerCurrentDeviceSession(force: false));
-
-      if (_supabaseService.requiresMfaVerification() && isTwoFactorPromptDue()) {
+      if (_supabaseService.requiresMfaVerification() ||
+          (_hasVerifiedMfa && isTwoFactorPromptDue())) {
+        _hasVerifiedMfa = true;
+        await _persistLocalMfaEnabled(true);
+        if (isStale()) return;
         final nav = _navigatorKey ?? rootNavigatorKey;
         nav.currentState?.popUntil((route) => route.isFirst);
         _status = VaultLockStatus.mfaRequired;
+        notifyListeners();
+        return;
       }
+
+      final wasRevoked = await checkCurrentDeviceRevocation();
+      if (wasRevoked || isStale()) return;
+      unawaited(registerCurrentDeviceSession(force: false));
       notifyListeners();
     } catch (e) {
       debugPrint('Biometric background Supabase reconnect warning: $e');
@@ -1873,20 +2407,31 @@ class AuthProvider with ChangeNotifier {
   Future<bool> toggleBiometrics(bool enable) async {
     _errorMessage = null;
     if (_isDuressMode) {
-      _errorMessage = 'Bu işlem mevcut modda kullanılamaz.';
+      _errorMessage = 'Biyometrik doğrulama şu anda kullanılamıyor.';
       notifyListeners();
       return false;
     }
     try {
       if (enable) {
         if (_masterKey == null) return false;
+        if (_biometricService.usesHardwareAndroidBridge) {
+          // Hardware Android keystore enrollment runs a single CryptoObject BiometricPrompt.
+          await runWithoutAutoLock(
+            () => _biometricService.enableBiometrics(_masterKey!),
+          );
+          _isBiometricEnabled = true;
+          notifyListeners();
+          return true;
+        }
         final authenticated = await runWithoutAutoLock(
           () => _biometricService.authenticate(
             reason: 'Biyometrik kilit açmayı aktifleştirmek için onaylayın',
           ),
         );
         if (authenticated) {
-          await _biometricService.enableBiometrics(_masterKey!);
+          await runWithoutAutoLock(
+            () => _biometricService.enableBiometrics(_masterKey!),
+          );
           _isBiometricEnabled = true;
           notifyListeners();
           return true;
@@ -1921,6 +2466,10 @@ class AuthProvider with ChangeNotifier {
     _status = VaultLockStatus.lockedWithPass;
     _securityLogService.logEvent(SecurityEventType.vaultLocked, reason);
 
+    // Clear ephemeral generated password history and pending autofill queues
+    PasswordGeneratorDialog.clearHistory();
+    unawaited(NativeBridgeService.clearPendingAutofillQueue());
+
     // Clear decoded image memory buffers (QR codes, avatars, attachments)
     BrandIconService.instance.clearMemoryCache();
     try {
@@ -1940,6 +2489,13 @@ class AuthProvider with ChangeNotifier {
   }
 
   Future<void> logout() async {
+    // In duress mode, signing out ONLY locks the decoy vault so a coerced logout
+    // cannot destroy or expose the real vault, biometrics, Quick PIN, or duress settings.
+    if (_isDuressMode) {
+      lockVault(reason: 'Oturum kapatıldı.');
+      return;
+    }
+
     _sessionEpoch++;
     final nav = _navigatorKey ?? rootNavigatorKey;
     nav.currentState?.popUntil((route) => route.isFirst);
@@ -1948,7 +2504,21 @@ class AuthProvider with ChangeNotifier {
     _masterKey = null;
     _isDuressMode = false;
     _lastDeviceRegisterAt = null;
-    BrandIconService.instance.clearMemoryCache();
+    PasswordGeneratorDialog.clearHistory();
+    TotpTickerService.instance.pause();
+
+    // Rotate browser bridge pairing token and clear disk + memory brand icon cache
+    if (BrowserBridgeService.instance != null) {
+      BrowserBridgeService.instance!.rotatePairingToken();
+    } else {
+      try {
+        await _secureStorage.delete(
+          key: BrowserBridgeService.pairingTokenStorageKey,
+        );
+      } catch (_) {}
+    }
+    await BrandIconService.instance.clearAllCaches();
+
     await _biometricService.disableBiometrics();
     await disableQuickPin();
     await disableDuressPassword();
@@ -1968,15 +2538,38 @@ class AuthProvider with ChangeNotifier {
     } catch (e) {
       debugPrint('logout clearAutofillIndex notice: $e');
     }
+    try {
+      await NativeBridgeService.clearPendingAutofillQueue();
+    } catch (e) {
+      debugPrint('logout clearPendingAutofillQueue notice: $e');
+    }
+
+    // Purge local security logs, lockout HMAC/signed state, and 2FA integrity keys
+    await _securityLogService.clearAllSecurityStateForLogout();
+    for (final k in const [
+      _keyMfaIntegrityDeviceKey,
+      AppConstants.keyTwoFactorLastVerifiedIso,
+      'multipad_2fa_hmac_signature_v1',
+      AppConstants.keyMfaEnabledLocalSig,
+    ]) {
+      try {
+        await _secureStorage.delete(key: k);
+      } catch (_) {}
+    }
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(AppConstants.keyMasterSalt);
+    await prefs.remove(AppConstants.keyLocalMasterKeyVerifier);
     await prefs.remove(AppConstants.keyCachedEmail);
     await prefs.remove(AppConstants.keyTwoFactorLastVerifiedIso);
+    await prefs.remove(AppConstants.keyMfaEnabledLocal);
     _currentUserEmail = null;
     _currentSalt = null;
     _hasVerifiedMfa = false;
     _twoFactorLastVerified = null;
+    _failedAttempts = 0;
+    _lockoutUntil = null;
+    _biometricDisabledDueToFailures = false;
 
     _status = VaultLockStatus.lockedWithPass;
     notifyListeners();

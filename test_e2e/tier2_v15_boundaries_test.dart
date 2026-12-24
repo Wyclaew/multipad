@@ -390,8 +390,11 @@ void main() {
       );
       final macParsed = jsonDecode(macJson) as Map<String, dynamic>;
       expect(macParsed['policies']['DisablePocket'], isTrue);
+      // S9 hardening: never globally disable Firefox extension signature checks
       expect(
-        macParsed['policies']['Preferences']['xpinstall.signatures.required']['Value'],
+        (macParsed['policies']['Preferences'] as Map?)
+                ?.containsKey('xpinstall.signatures.required') ??
+            false,
         isFalse,
       );
     });

@@ -199,21 +199,56 @@ class _AuthScreenState extends State<AuthScreen> {
       return;
     }
 
+    final l10n = context.l10n;
     if (email.isEmpty || !email.contains('@')) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Geçerli bir e-posta adresi girin.')),
+        SnackBar(
+          content: Text(
+            l10n.tr(
+              'Geçerli bir e-posta adresi girin.',
+              'Enter a valid email address.',
+            ),
+          ),
+        ),
       );
       return;
     }
-    if (password.length < 8) {
+    if (_isRegistering && password.length < 8) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Ana parola en az 8 karakter olmalıdır.')),
+        SnackBar(
+          content: Text(
+            l10n.tr(
+              'Ana parola en az 8 karakter olmalıdır.',
+              'Master password must be at least 8 characters.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+    if (!_isRegistering && password.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            l10n.tr(
+              'Lütfen ana parolanızı girin.',
+              'Please enter your master password.',
+            ),
+          ),
+        ),
       );
       return;
     }
     if (_isRegistering && password != _confirmPasswordController.text) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Girilen parolalar eşleşmiyor!')),
+        SnackBar(
+          content: Text(
+            l10n.tr(
+              'Girilen parolalar eşleşmiyor!',
+              'Passwords do not match.',
+            ),
+          ),
+        ),
       );
       return;
     }

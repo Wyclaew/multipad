@@ -50,15 +50,12 @@ class _BackupScreenState extends State<BackupScreen> {
     try {
       final auth = context.read<AuthProvider>();
       final vault = context.read<VaultProvider>();
-      if (auth.isDuressMode) {
-        throw Exception(
-          l10n.tr('Bu modda yedek alınamaz.', 'Backup is disabled in duress mode.'),
-        );
-      }
       final backupService = BackupService(auth.cryptoService);
       final pkg = await backupService.exportEncryptedBackup(
         items: vault.allItems,
         backupPassword: pass,
+        vaultMasterKey: auth.isDuressMode ? null : auth.masterKey,
+        attachmentsOverride: auth.isDuressMode ? const [] : null,
       );
       setState(() => _exportedPackage = pkg);
       if (mounted) {
@@ -112,6 +109,8 @@ class _BackupScreenState extends State<BackupScreen> {
       final importedItems = await backupService.importEncryptedBackup(
         backupString: pkg,
         backupPassword: pass,
+        vaultMasterKey: auth.masterKey,
+        restoreAttachmentsToLocalStorage: !auth.isDuressMode,
       );
 
       final count = await vault.importBulk(itemsToImport: importedItems);

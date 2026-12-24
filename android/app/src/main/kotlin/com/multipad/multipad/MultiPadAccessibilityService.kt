@@ -53,6 +53,11 @@ class MultiPadAccessibilityService : AccessibilityService() {
                 svc?.disableIdleEventsAndCancelPolling()
             }
         }
+
+        fun clearPendingQuickFill() {
+            pendingQueue.clear()
+            instance?.disableIdleEventsAndCancelPolling()
+        }
     }
 
     private data class SplitOtpCandidate(
@@ -74,6 +79,8 @@ class MultiPadAccessibilityService : AccessibilityService() {
     private var shadePollRunnable: Runnable? = null
     private var pendingFillRunnable: Runnable? = null
     private var eventWindowTimeoutRunnable: Runnable? = null
+    private var otpClipboardClearRunnable: Runnable? = null
+    private var lastOtpCopiedTimestampMs: Long = 0L
     private var pendingFillStartedAtMs: Long = 0L
 
     override fun onServiceConnected() {
@@ -413,9 +420,9 @@ class MultiPadAccessibilityService : AccessibilityService() {
             }
             val contentDesc = node.contentDescription?.toString() ?: ""
 
-            // 1. Detect browser URL bar domain (browsers only)
+            // 1. Detect browser URL bar domain (certificate-verified browsers only)
             val nodePkg = node.packageName?.toString()?.lowercase(Locale.US) ?: primaryPkg
-            if (EntryMatcher.isBrowserPackage(nodePkg) &&
+            if (AndroidBrowserVerifier.isVerifiedBrowserPackage(applicationContext, nodePkg) &&
                 UrlBarDetector.isUrlBarNode(viewId) &&
                 text.isNotBlank()
             ) {
@@ -582,43 +589,83 @@ class MultiPadAccessibilityService : AccessibilityService() {
             ?: generateTotp(entry.totpSecret)
 
         if (effectiveOtp != null) {
+            var filledOtpField = false
             if (scan.splitOtpNodes.isNotEmpty()) {
                 val count = minOf(scan.splitOtpNodes.size, effectiveOtp.length)
                 for (i in 0 until count) {
                     if (setNodeText(scan.splitOtpNodes[i], effectiveOtp[i].toString())) {
                         filledAny = true
+                        filledOtpField = true
                     }
                 }
             } else if (scan.otpNode != null) {
                 if (setNodeText(scan.otpNode, effectiveOtp)) {
                     filledAny = true
+                    filledOtpField = true
                 }
             }
 
-            // Always copy 2FA code with confidential flags for multi-step logins
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val clip = ClipData.newPlainText("2FA Token", effectiveOtp)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                clip.description.extras = PersistableBundle().apply {
-                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            if (!filledOtpField) {
+                // Only copy 2FA code to confidential clipboard when no OTP field was filled on screen,
+                // never display plaintext OTP digits in a Toast, and auto-clear after 30 seconds.
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = ClipData.newPlainText("2FA Token", effectiveOtp)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    }
                 }
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                clip.description.extras = PersistableBundle().apply {
-                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                clipboard?.setPrimaryClip(clip)
+                lastOtpCopiedTimestampMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    clipboard?.primaryClipDescription?.timestamp ?: System.currentTimeMillis()
+                } else {
+                    System.currentTimeMillis()
                 }
-            }
-            clipboard?.setPrimaryClip(clip)
+                scheduleOtpClipboardClear(clipboard)
 
-            if (filledAny) {
-                showToast("MultiPad: Bilgiler dolduruldu. 2FA Kodu ($effectiveOtp) panoya kopyalandı!")
+                if (filledAny) {
+                    showToast("MultiPad: Bilgiler dolduruldu. 2FA kodu panoya kopyalandı.")
+                } else {
+                    showToast("MultiPad: 2FA kodu panoya kopyalandı.")
+                }
             } else {
-                showToast("MultiPad: 2FA Kodu ($effectiveOtp) panoya kopyalandı!")
+                showToast("MultiPad: Giriş ve 2FA bilgileri dolduruldu!")
             }
         } else if (filledAny) {
             showToast("MultiPad: Giriş bilgileri dolduruldu!")
         } else {
             showToast("MultiPad: Doldurulacak alan bulunamadı.")
         }
+    }
+
+    private fun scheduleOtpClipboardClear(clipboard: ClipboardManager?) {
+        if (clipboard == null) return
+        otpClipboardClearRunnable?.let { mainHandler.removeCallbacks(it) }
+        val expectedCopiedTs = lastOtpCopiedTimestampMs
+        val clearTask = Runnable {
+            otpClipboardClearRunnable = null
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && expectedCopiedTs > 0L) {
+                    val currentTs = clipboard.primaryClipDescription?.timestamp ?: 0L
+                    if (currentTs > 0L && currentTs > expectedCopiedTs + 2_000L) {
+                        return@Runnable
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    clipboard.clearPrimaryClip()
+                } else {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                }
+                lastOtpCopiedTimestampMs = 0L
+            } catch (_: Exception) {
+            }
+        }
+        otpClipboardClearRunnable = clearTask
+        mainHandler.postDelayed(clearTask, 30_000L)
     }
 
     private fun generateTotp(rawSecret: String): String? {
@@ -632,7 +679,7 @@ class MultiPadAccessibilityService : AccessibilityService() {
         hasPasswordField: Boolean,
         hasOtpField: Boolean,
     ) {
-        val intent = Intent(this, MainActivity::class.java).apply {
+        val intent = Intent(this, InternalAutofillTrampolineActivity::class.java).apply {
             putExtra(MainActivity.EXTRA_MULTIPAD_ACTION, MainActivity.ACTION_QUICK_SEARCH)
             putExtra(MainActivity.EXTRA_FILTER_PACKAGE, pkgName)
             if (domain != null) {
@@ -641,11 +688,7 @@ class MultiPadAccessibilityService : AccessibilityService() {
             putExtra(MainActivity.EXTRA_QUICK_FILL_PENDING, quickFillPending)
             putExtra(MainActivity.EXTRA_HAS_PASSWORD_FIELD, hasPasswordField)
             putExtra(MainActivity.EXTRA_HAS_OTP_FIELD, hasOtpField)
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP,
-            )
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(intent)
     }

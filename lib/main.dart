@@ -17,10 +17,8 @@ import 'screens/splash_screen.dart';
 import 'services/browser_bridge_service.dart';
 import 'services/native_bridge_service.dart';
 import 'services/pending_capture_coordinator.dart';
-import 'services/totp_service.dart';
 import 'services/totp_ticker_service.dart';
 import 'services/update_service.dart';
-import 'models/vault_item.dart';
 import 'widgets/desktop_title_bar.dart';
 import 'widgets/quick_search_dialog.dart';
 import 'widgets/update_dialog.dart';
@@ -542,6 +540,10 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
         if (!mounted) return false;
         return context.read<AuthProvider>().isUnlocked;
       },
+      isDuressMode: () {
+        if (!mounted) return false;
+        return context.read<AuthProvider>().isDuressMode;
+      },
       getItems: () {
         if (!mounted) return [];
         return context.read<VaultProvider>().items;
@@ -549,6 +551,39 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
       onSaveItem: (item) async {
         if (!mounted) return;
         await context.read<VaultProvider>().saveItem(item);
+      },
+      onConfirmCredentialUpdate: (existing, newPassword) async {
+        if (!mounted) return false;
+        final ctx = rootNavigatorKey.currentContext;
+        if (ctx == null || !ctx.mounted) return false;
+        final l10n = AppLocalizations.of(ctx);
+        final title = existing.title.isEmpty ? existing.website : existing.title;
+        final approved = await showDialog<bool>(
+          context: ctx,
+          barrierDismissible: false,
+          builder: (dlgCtx) => AlertDialog(
+            title: Text(
+              l10n.tr('Şifre Güncellemesini Onayla', 'Confirm Password Update'),
+            ),
+            content: Text(
+              l10n.tr(
+                'Tarayıcı eklentisi "$title" (${existing.username}) kaydının parolasını güncellemek istiyor. Onaylıyor musunuz?',
+                'The browser extension wants to update the password for "$title" (${existing.username}). Approve?',
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dlgCtx).pop(false),
+                child: Text(l10n.cancel),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dlgCtx).pop(true),
+                child: Text(l10n.confirm),
+              ),
+            ],
+          ),
+        );
+        return approved == true;
       },
     );
     BrowserBridgeService.instance = _browserBridge;
@@ -677,6 +712,9 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
         _wasUnlocked != auth.isUnlocked) {
       final bool lockStateChanged = _wasUnlocked != auth.isUnlocked;
       if (_wasUnlocked && !auth.isUnlocked) {
+        _pendingQuickSearchContext = null;
+        NativeBridgeService.consumeLastQuickSearchContext();
+        _browserBridge?.resetDuressSession();
         rootNavigatorKey.currentState?.popUntil((route) => route.isFirst);
       }
       final bool justUnlocked = !_wasUnlocked && auth.isUnlocked;
@@ -689,6 +727,14 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
       }
 
       if (justUnlocked) {
+        // B6: Ensure live 2FA countdown ticker resumes after in-app Lock -> Unlock.
+        TotpTickerService.instance.resume();
+
+        // S1: Consume any stale pending quick-search context on normal unlock instead of
+        // firing a delayed zero-confirmation auto-fill into another app.
+        _pendingQuickSearchContext = null;
+        NativeBridgeService.consumeLastQuickSearchContext();
+
         final ctx = rootNavigatorKey.currentContext;
         if (ctx != null) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -696,24 +742,6 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
               PendingCaptureCoordinator.checkAndShow(ctx);
             }
           });
-        }
-
-        final pendingQuick =
-            _pendingQuickSearchContext ?? NativeBridgeService.lastQuickSearchContext;
-        if (pendingQuick != null &&
-            pendingQuick.quickFillPending &&
-            !_quickSearchDialogOpen) {
-          if (_awaitingSplashCompletion) {
-            _deferredQuickSearch = true;
-          } else {
-            _pendingQuickSearchContext = null;
-            NativeBridgeService.consumeLastQuickSearchContext();
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) {
-                _dispatchQuickFillAfterUnlock(pendingQuick);
-              }
-            });
-          }
         }
       }
     }
@@ -771,78 +799,6 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
     } finally {
       _isCheckingStartupUpdate = false;
     }
-  }
-
-  Future<void> _dispatchQuickFillAfterUnlock(
-    QuickSearchContext pendingCtx,
-  ) async {
-    if (!mounted) return;
-    final auth = context.read<AuthProvider>();
-    final vault = context.read<VaultProvider>();
-    if (!auth.isUnlocked) return;
-
-    if (vault.isLoading) {
-      final completer = Completer<void>();
-      late VoidCallback listener;
-      listener = () {
-        if (!vault.isLoading && !completer.isCompleted) {
-          vault.removeListener(listener);
-          completer.complete();
-        }
-      };
-      vault.addListener(listener);
-      try {
-        await completer.future.timeout(const Duration(seconds: 5));
-      } catch (_) {
-        vault.removeListener(listener);
-      }
-    }
-
-    if (!mounted || !auth.isUnlocked) return;
-    final strongMatches =
-        QuickSearchDialog.findStrongContextMatches(vault.items, pendingCtx);
-    if (strongMatches.length == 1) {
-      await _performDirectQuickFill(strongMatches.first, pendingCtx);
-      return;
-    }
-
-    if (_quickSearchDialogOpen) return;
-    final navCtx = rootNavigatorKey.currentContext;
-    if (navCtx == null || !navCtx.mounted) return;
-    _quickSearchDialogOpen = true;
-    try {
-      await showDialog<void>(
-        context: navCtx,
-        builder: (_) => QuickSearchDialog(
-          quickSearchContext: pendingCtx,
-          autoFillSingleMatch: false,
-        ),
-      );
-    } finally {
-      _quickSearchDialogOpen = false;
-    }
-  }
-
-  Future<void> _performDirectQuickFill(
-    VaultItem item,
-    QuickSearchContext ctx,
-  ) async {
-    final otp = item.totpSecret.trim().isNotEmpty
-        ? (TotpService.generateCode(item.totpSecret) ?? '')
-        : '';
-    await NativeBridgeService.returnToPreviousApp(
-      quickFillPayload: {
-        if (item.username.isNotEmpty) 'username': item.username,
-        if (item.password.isNotEmpty) 'password': item.password,
-        if (item.totpSecret.trim().isNotEmpty)
-          'totpSecret': item.totpSecret.trim(),
-        if (otp.isNotEmpty) 'otpCode': otp,
-        if (ctx.packageName != null && ctx.packageName!.isNotEmpty)
-          'targetPackage': ctx.packageName!,
-        if (ctx.domain != null && ctx.domain!.isNotEmpty)
-          'targetDomain': ctx.domain!,
-      },
-    );
   }
 
   @override
@@ -915,41 +871,24 @@ class VaultLifecycleShellState extends State<VaultLifecycleShell>
       return;
     }
 
-    final auth = context.read<AuthProvider>();
-    final vault = context.read<VaultProvider>();
     final quickCtx =
         _pendingQuickSearchContext ?? NativeBridgeService.lastQuickSearchContext;
 
-    if (auth.isUnlocked &&
-        quickCtx != null &&
-        quickCtx.quickFillPending &&
-        !vault.isLoading) {
-      final strongMatches =
-          QuickSearchDialog.findStrongContextMatches(vault.items, quickCtx);
-      if (strongMatches.length == 1) {
-        _pendingQuickSearchContext = null;
-        NativeBridgeService.consumeLastQuickSearchContext();
-        await _performDirectQuickFill(strongMatches.first, quickCtx);
-        return;
-      }
-    }
-
+    // S1: Always present the interactive QuickSearchDialog so the user explicitly
+    // inspects the target app/domain and confirms credential delivery.
     _quickSearchDialogOpen = true;
     try {
       await showDialog<void>(
         context: ctx,
         builder: (_) => QuickSearchDialog(
           quickSearchContext: quickCtx,
-          autoFillSingleMatch:
-              (quickCtx?.quickFillPending ?? false) && !auth.isUnlocked,
+          autoFillSingleMatch: false,
         ),
       );
     } finally {
       _quickSearchDialogOpen = false;
-      if (mounted && context.read<AuthProvider>().isUnlocked) {
-        _pendingQuickSearchContext = null;
-        NativeBridgeService.consumeLastQuickSearchContext();
-      }
+      _pendingQuickSearchContext = null;
+      NativeBridgeService.consumeLastQuickSearchContext();
     }
   }
 

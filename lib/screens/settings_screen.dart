@@ -48,6 +48,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _loadMfaFactors() async {
+    if (!mounted) return;
+    if (context.read<AuthProvider>().isDuressMode) {
+      return;
+    }
     if (!SupabaseService.isInitialized || SupabaseService.currentUser == null) {
       return;
     }
@@ -109,6 +113,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _openQuickPinDialog(AuthProvider auth) async {
     final l10n = context.l10n;
+    final showPinActive = !auth.isDuressMode && auth.isQuickPinEnabled;
     final pinCtrl = TextEditingController();
     final confirmCtrl = TextEditingController();
     String? localErr;
@@ -118,7 +123,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) => AlertDialog(
           title: Text(
-            auth.isQuickPinEnabled
+            showPinActive
                 ? l10n.tr('Hızlı PIN Değiştir', 'Change Quick PIN')
                 : l10n.tr('Hızlı PIN Oluştur', 'Set Up Quick PIN'),
           ),
@@ -127,8 +132,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             children: [
               Text(
                 l10n.tr(
-                  '4–12 haneli sayısal PIN belirleyin. 3 hatalı denemede PIN sıfırlanır ve ana parola istenir.',
-                  'Choose a 4–12 digit numeric PIN. After 3 failed attempts, PIN is cleared and Master Password is required.',
+                  '6–12 haneli sayısal PIN belirleyin. 3 hatalı denemede PIN sıfırlanır ve ana parola istenir.',
+                  'Choose a 6–12 digit numeric PIN. After 3 failed attempts, PIN is cleared and Master Password is required.',
                 ),
                 style: Theme.of(ctx).textTheme.bodySmall,
               ),
@@ -139,7 +144,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 obscureText: true,
                 maxLength: 12,
                 decoration: InputDecoration(
-                  labelText: l10n.tr('Yeni PIN (4–12 rakam)', 'New PIN (4–12 digits)'),
+                  labelText: l10n.tr('Yeni PIN (6–12 rakam)', 'New PIN (6–12 digits)'),
                   border: const OutlineInputBorder(),
                 ),
               ),
@@ -165,17 +170,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ],
           ),
           actions: [
-            if (auth.isQuickPinEnabled)
+            if (showPinActive)
               TextButton(
                 onPressed: () async {
-                  await auth.disableQuickPin();
+                  final disabled = await auth.disableQuickPin();
                   if (!ctx.mounted) return;
                   Navigator.of(ctx).pop(false);
                   if (!mounted) return;
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
                       content: Text(
-                        l10n.tr('Hızlı PIN devre dışı bırakıldı.', 'Quick PIN disabled.'),
+                        disabled
+                            ? l10n.tr('Hızlı PIN devre dışı bırakıldı.', 'Quick PIN disabled.')
+                            : (auth.errorMessage ?? l10n.tr('İşlem tamamlanamadı.', 'Operation failed.')),
                       ),
                     ),
                   );
@@ -193,11 +200,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onPressed: () async {
                 final pin = pinCtrl.text.trim();
                 final conf = confirmCtrl.text.trim();
-                if (!RegExp(r'^\d{4,12}$').hasMatch(pin)) {
+                if (!RegExp(r'^\d{6,12}$').hasMatch(pin)) {
                   setDlg(() {
                     localErr = l10n.tr(
-                      'PIN 4 ile 12 arasında yalnızca rakamlardan oluşmalıdır.',
-                      'PIN must be 4–12 digits only.',
+                      'PIN 6 ile 12 arasında yalnızca rakamlardan oluşmalıdır.',
+                      'PIN must be 6–12 digits only.',
                     );
                   });
                   return;
@@ -469,6 +476,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _openDuressDialog(AuthProvider auth) async {
     final l10n = context.l10n;
+    final showDuressActive = !auth.isDuressMode && auth.isDuressEnabled;
     final passCtrl = TextEditingController();
     final confCtrl = TextEditingController();
     String? err;
@@ -496,7 +504,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 controller: passCtrl,
                 obscureText: true,
                 decoration: InputDecoration(
-                  labelText: l10n.tr('Panik Parolası (min 6 karakter)', 'Duress Password (min 6 chars)'),
+                  labelText: l10n.tr('Panik Parolası (min 8 karakter)', 'Duress Password (min 8 chars)'),
                   border: const OutlineInputBorder(),
                 ),
               ),
@@ -519,19 +527,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ],
           ),
           actions: [
-            if (auth.isDuressEnabled)
+            if (showDuressActive)
               TextButton(
                 onPressed: running
                     ? null
                     : () async {
-                        await auth.disableDuressPassword();
+                        final disabled = await auth.disableDuressPassword();
                         if (!ctx.mounted) return;
                         Navigator.of(ctx).pop(false);
                         if (!mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
                             content: Text(
-                              l10n.tr('Panik parolası kaldırıldı.', 'Duress password disabled.'),
+                              disabled
+                                  ? l10n.tr('Panik parolası kaldırıldı.', 'Duress password disabled.')
+                                  : (auth.errorMessage ?? l10n.tr('İşlem tamamlanamadı.', 'Operation failed.')),
                             ),
                           ),
                         );
@@ -549,6 +559,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onPressed: running
                   ? null
                   : () async {
+                      if (passCtrl.text.length < 8) {
+                        setDlg(
+                          () => err = l10n.tr(
+                            'Panik parolası en az 8 karakter olmalıdır.',
+                            'Duress password must be at least 8 characters.',
+                          ),
+                        );
+                        return;
+                      }
                       if (passCtrl.text != confCtrl.text) {
                         setDlg(() => err = l10n.tr('Parolalar eşleşmiyor.', 'Passwords do not match.'));
                         return;
@@ -975,8 +994,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
     final isMacOS = !kIsWeb && Platform.isMacOS;
     final isAndroid = !kIsWeb && Platform.isAndroid;
-    final isCloudConnected =
-        SupabaseService.isInitialized && SupabaseService.currentUser != null;
+    final isCloudConnected = !auth.isDuressMode &&
+        SupabaseService.isInitialized &&
+        SupabaseService.currentUser != null;
 
     return Scaffold(
       appBar: AppBar(title: Text(l10n.settings)),
@@ -1051,7 +1071,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 SwitchListTile(
                   secondary: const Icon(Icons.fingerprint),
                   title: Text(l10n.tr('Biyometrik Kilit Açma', 'Biometric Unlock')),
-                  subtitle: auth.isBiometricTemporarilyDisabled
+                  subtitle: (!auth.isDuressMode && auth.isBiometricTemporarilyDisabled)
                       ? Text(
                           l10n.tr(
                             'Geçici olarak devre dışı',
@@ -1060,7 +1080,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           style: const TextStyle(color: Colors.orangeAccent),
                         )
                       : null,
-                  value: auth.isBiometricEnabled,
+                  value: auth.isDuressMode ? false : auth.isBiometricEnabled,
                   onChanged: (v) async {
                     final messenger = ScaffoldMessenger.of(context);
                     final ok = await auth.toggleBiometrics(v);
@@ -1076,53 +1096,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 leading: const Icon(Icons.pin_outlined),
                 title: Text(l10n.quickPin),
                 subtitle: Text(
-                  auth.isQuickPinEnabled
+                  (!auth.isDuressMode && auth.isQuickPinEnabled)
                       ? l10n.tr('Aktif', 'Enabled')
                       : l10n.tr('Kapalı', 'Off'),
                 ),
                 onTap: () => _openQuickPinDialog(auth),
               ),
 
-              if (!auth.isDuressMode) ...[
-                ListTile(
-                  leading: const Icon(Icons.enhanced_encryption_outlined),
-                  title: Text(l10n.tr('Anahtar Türetme', 'Key Derivation')),
-                  subtitle: Text(
-                    auth.isArgon2idActive
-                        ? 'Argon2id'
-                        : l10n.tr(
-                            'PBKDF2 (Argon2id mevcut)',
-                            'PBKDF2 (Argon2id available)',
-                          ),
-                  ),
-                  trailing: auth.isArgon2idActive
-                      ? const Icon(Icons.verified, color: Colors.green)
-                      : const Icon(Icons.chevron_right),
-                  onTap: auth.isArgon2idActive
-                      ? null
-                      : () => _openUpgradeArgon2idDialog(auth, vault),
+              ListTile(
+                leading: const Icon(Icons.enhanced_encryption_outlined),
+                title: Text(l10n.tr('Anahtar Türetme', 'Key Derivation')),
+                subtitle: Text(
+                  auth.isArgon2idActive
+                      ? 'Argon2id'
+                      : l10n.tr(
+                          'PBKDF2 (Argon2id mevcut)',
+                          'PBKDF2 (Argon2id available)',
+                        ),
                 ),
+                trailing: auth.isArgon2idActive
+                    ? const Icon(Icons.verified, color: Colors.green)
+                    : const Icon(Icons.chevron_right),
+                onTap: auth.isArgon2idActive
+                    ? null
+                    : () => _openUpgradeArgon2idDialog(auth, vault),
+              ),
 
-                ListTile(
-                  leading: const Icon(Icons.password_outlined),
-                  title: Text(l10n.tr('Ana Parolayı Değiştir', 'Change Master Password')),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _openChangeMasterPasswordDialog(auth, vault),
-                ),
+              ListTile(
+                leading: const Icon(Icons.password_outlined),
+                title: Text(l10n.tr('Ana Parolayı Değiştir', 'Change Master Password')),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => _openChangeMasterPasswordDialog(auth, vault),
+              ),
 
-                ListTile(
-                  leading: const Icon(Icons.warning_amber_rounded),
-                  title: Text(
-                    l10n.tr('Panik Parolası', 'Duress Password'),
-                  ),
-                  subtitle: Text(
-                    auth.isDuressEnabled
-                        ? l10n.tr('Aktif', 'Enabled')
-                        : l10n.tr('Kapalı', 'Off'),
-                  ),
-                  onTap: () => _openDuressDialog(auth),
+              ListTile(
+                leading: const Icon(Icons.warning_amber_rounded),
+                title: Text(
+                  l10n.tr('Panik Parolası', 'Duress Password'),
                 ),
-              ],
+                subtitle: Text(
+                  (!auth.isDuressMode && auth.isDuressEnabled)
+                      ? l10n.tr('Aktif', 'Enabled')
+                      : l10n.tr('Kapalı', 'Off'),
+                ),
+                onTap: () => _openDuressDialog(auth),
+              ),
 
               ListTile(
                 leading: const Icon(Icons.av_timer_outlined),
@@ -1142,6 +1160,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     (value: 90, label: l10n.tr('90 gün', '90 days'), subtitle: null),
                   ],
                   onSelected: (days) async {
+                    if (auth.isDuressMode) return;
                     await settings.setTwoFactorRepromptDays(days);
                     await auth.refreshSecurityState();
                   },
@@ -1427,22 +1446,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
 
-              if (!auth.isDuressMode)
-                ListTile(
-                  leading: Icon(
-                    isCloudConnected ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
-                    color: isCloudConnected ? Colors.green : null,
-                  ),
-                  title: Text(l10n.tr('Bulut Senkronizasyonu', 'Cloud Sync')),
-                  subtitle: Text(
-                    isCloudConnected
-                        ? (auth.currentUserEmail ?? SupabaseService.currentUser?.email ?? 'Connected')
-                        : l10n.tr('Bağlı değil', 'Not connected'),
-                  ),
-                  onTap: () => isCloudConnected
-                      ? vault.loadVault()
-                      : _openCloudConnectDialog(auth, vault),
+              ListTile(
+                leading: Icon(
+                  (!auth.isDuressMode && isCloudConnected)
+                      ? Icons.cloud_done_outlined
+                      : Icons.cloud_off_outlined,
+                  color: (!auth.isDuressMode && isCloudConnected) ? Colors.green : null,
                 ),
+                title: Text(l10n.tr('Bulut Senkronizasyonu', 'Cloud Sync')),
+                subtitle: Text(
+                  (!auth.isDuressMode && isCloudConnected)
+                      ? (auth.currentUserEmail ?? SupabaseService.currentUser?.email ?? 'Connected')
+                      : l10n.tr('Bağlı değil', 'Not connected'),
+                ),
+                onTap: () => (!auth.isDuressMode && isCloudConnected)
+                    ? vault.loadVault()
+                    : _openCloudConnectDialog(auth, vault),
+              ),
 
               SwitchListTile(
                 secondary: const Icon(Icons.auto_awesome_outlined),
@@ -1700,7 +1720,7 @@ class _BrowserBridgeCardState extends State<_BrowserBridgeCard> {
     final port = bridge?.port != null && bridge!.port > 0
         ? bridge.port
         : BrowserBridgeService.defaultPort;
-    final pairingCode = bridge?.pairingCode ?? '849201';
+    final pairingCode = bridge?.pairingCode ?? '';
     final formattedPin = _formatPin(pairingCode);
 
     return Card(
@@ -1846,10 +1866,12 @@ class _BrowserBridgeCardState extends State<_BrowserBridgeCard> {
                     children: [
                       FilledButton.tonalIcon(
                         key: const ValueKey('btn_copy_pairing_pin'),
-                        onPressed: () => _copyPin(
-                          pairingCode,
-                          settings.clipboardTimeoutSeconds,
-                        ),
+                        onPressed: pairingCode.isEmpty
+                            ? null
+                            : () => _copyPin(
+                                  pairingCode,
+                                  settings.clipboardTimeoutSeconds,
+                                ),
                         icon: Icon(
                           _copied ? Icons.check_rounded : Icons.copy_rounded,
                           size: 18,

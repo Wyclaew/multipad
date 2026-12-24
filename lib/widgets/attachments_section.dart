@@ -1,6 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
@@ -27,7 +28,38 @@ class AttachmentsSection extends StatefulWidget {
 }
 
 class _AttachmentsSectionState extends State<AttachmentsSection> {
+  static const int _maxAttachmentBytes = 10 * 1024 * 1024;
   bool _isBusy = false;
+  final Set<String> _sessionAddedAttachmentIds = <String>{};
+  VaultProvider? _vaultProviderRef;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _vaultProviderRef = context.read<VaultProvider>();
+  }
+
+  @override
+  void dispose() {
+    // Clean up any newly uploaded attachments if the user exited the editor without saving
+    final vault = _vaultProviderRef;
+    if (vault != null && _sessionAddedAttachmentIds.isNotEmpty) {
+      VaultItem? savedItem;
+      for (final item in vault.allItems) {
+        if (item.id == widget.itemId) {
+          savedItem = item;
+          break;
+        }
+      }
+      final persistedIds = savedItem?.attachments.map((a) => a.id).toSet() ?? const <String>{};
+      for (final addedId in _sessionAddedAttachmentIds) {
+        if (!persistedIds.contains(addedId)) {
+          unawaited(vault.deleteEncryptedAttachment(addedId));
+        }
+      }
+    }
+    super.dispose();
+  }
 
   String _guessMime(String fileName) {
     final ext = p.extension(fileName).toLowerCase();
@@ -64,19 +96,41 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
 
     setState(() => _isBusy = true);
     try {
+      // Avoid loading arbitrarily huge files into RAM before checking file size on native platforms
       final result = await auth.runWithoutAutoLock(
-        () => FilePicker.pickFiles(withData: true),
+        () => FilePicker.pickFiles(withData: kIsWeb),
       );
       if (result == null || result.files.isEmpty) return;
 
       final file = result.files.first;
+      int? preCheckSize = file.size > 0 ? file.size : null;
+      if (preCheckSize == null && !kIsWeb && file.path != null) {
+        try {
+          preCheckSize = await File(file.path!).length();
+        } catch (_) {}
+      }
+      if (preCheckSize != null && preCheckSize > _maxAttachmentBytes) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              l10n.tr(
+                'Maksimum 10 MB dosya eki desteklenmektedir.',
+                'Maximum attachment size is 10 MB.',
+              ),
+            ),
+          ),
+        );
+        return;
+      }
+
       Uint8List? bytes = file.bytes;
-      if (bytes == null && file.path != null) {
+      if (bytes == null && !kIsWeb && file.path != null) {
         bytes = await File(file.path!).readAsBytes();
       }
       if (bytes == null) return;
 
-      if (bytes.length > 10 * 1024 * 1024) {
+      if (bytes.length > _maxAttachmentBytes) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -97,6 +151,7 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
         mimeType: _guessMime(file.name),
         bytes: bytes,
       );
+      _sessionAddedAttachmentIds.add(meta.id);
 
       widget.onChanged([...widget.attachments, meta]);
       if (!mounted) return;
@@ -236,8 +291,13 @@ class _AttachmentsSectionState extends State<AttachmentsSection> {
   }
 
   Future<void> _removeAttachment(VaultAttachmentMeta meta) async {
-    final vault = context.read<VaultProvider>();
-    await vault.deleteEncryptedAttachment(meta.id);
+    // Only stage removal in the editor's list; VaultProvider.saveItem() commits deletions
+    // so cancelling/exiting without saving never destroys an existing attachment.
+    // If this attachment was newly added during this unsaved editing session, delete it immediately.
+    if (_sessionAddedAttachmentIds.remove(meta.id)) {
+      final vault = context.read<VaultProvider>();
+      await vault.deleteEncryptedAttachment(meta.id);
+    }
     widget.onChanged(
       widget.attachments.where((a) => a.id != meta.id).toList(),
     );

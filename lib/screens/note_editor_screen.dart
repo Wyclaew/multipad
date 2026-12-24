@@ -40,23 +40,43 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
   bool _isPreviewMode = false;
   bool _isSaving = false;
 
-  late String _originalTitle;
-  late String _originalContent;
-  late List<String> _originalTags;
-  late String? _originalFolderId;
-  late int _originalFieldCount;
-  late int _originalAttachmentCount;
+  late String _originalSnapshot;
+  bool _lastDirtyState = false;
+
+  String _computeSnapshot() {
+    final fieldsSig = _customFields
+        .map((f) => '${f.id}\u0001${f.label}\u0001${f.value}\u0001${f.type.name}\u0001${f.isHidden}')
+        .join('\u0002');
+    final attSig = _attachments
+        .map((a) => '${a.id}\u0001${a.fileName}\u0001${a.sizeBytes}')
+        .join('\u0002');
+    return [
+      _titleController.text,
+      _contentController.text,
+      _folderId ?? '',
+      _tags.join('\u0001'),
+      fieldsSig,
+      attSig,
+      _isFavorite ? '1' : '0',
+      _isPinned ? '1' : '0',
+    ].join('\u0000');
+  }
+
+  void _syncDirtyState() {
+    final dirty = _hasUnsavedChanges;
+    if (dirty != _lastDirtyState && mounted) {
+      setState(() => _lastDirtyState = dirty);
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     final item = widget.initialItem;
     _itemId = item?.id ?? const Uuid().v4();
-    _originalTitle = item?.title ?? '';
-    _originalContent = item?.content ?? '';
 
-    _titleController = TextEditingController(text: _originalTitle);
-    _contentController = TextEditingController(text: _originalContent);
+    _titleController = TextEditingController(text: item?.title ?? '');
+    _contentController = TextEditingController(text: item?.content ?? '');
     _tagInputController = TextEditingController();
     _tags = List<String>.from(item?.tags ?? const []);
     _customFields = List<CustomField>.from(item?.customFields ?? const []);
@@ -66,45 +86,40 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
     _revisions = List<VaultItemRevision>.from(item?.revisions ?? const []);
     _folderId = item?.folderId ?? widget.initialFolderId;
 
-    _originalTags = List<String>.from(_tags);
-    _originalFolderId = _folderId;
-    _originalFieldCount = _customFields.length;
-    _originalAttachmentCount = _attachments.length;
-
     _isFavorite = item?.isFavorite ?? false;
     _isPinned = item?.isPinned ?? false;
+    _originalSnapshot = _computeSnapshot();
+
+    _titleController.addListener(_syncDirtyState);
+    _contentController.addListener(_syncDirtyState);
   }
 
   @override
   void dispose() {
+    _titleController.removeListener(_syncDirtyState);
+    _contentController.removeListener(_syncDirtyState);
     _titleController.dispose();
     _contentController.dispose();
     _tagInputController.dispose();
     super.dispose();
   }
 
-  bool get _hasUnsavedChanges =>
-      _titleController.text != _originalTitle ||
-      _contentController.text != _originalContent ||
-      _folderId != _originalFolderId ||
-      _tags.join(',') != _originalTags.join(',') ||
-      _customFields.length != _originalFieldCount ||
-      _attachments.length != _originalAttachmentCount;
+  bool get _hasUnsavedChanges => _computeSnapshot() != _originalSnapshot;
 
   void _insertMarkdownSnippet(String snippet) {
     final text = _contentController.text;
     final sel = _contentController.selection;
     final start = sel.isValid ? sel.start : text.length;
     final end = sel.isValid ? sel.end : text.length;
-    final prefixNewline =
-        start > 0 && text[start - 1] != '\n' && snippet.startsWith('\n') == false
-            ? ''
-            : '';
-    final updated = text.replaceRange(start, end, '$prefixNewline$snippet');
+    final effectiveSnippet =
+        (start == 0 || text[start - 1] == '\n') && snippet.startsWith('\n')
+            ? snippet.substring(1)
+            : snippet;
+    final updated = text.replaceRange(start, end, effectiveSnippet);
     _contentController.value = TextEditingValue(
       text: updated,
       selection: TextSelection.collapsed(
-        offset: start + prefixNewline.length + snippet.length,
+        offset: start + effectiveSnippet.length,
       ),
     );
     setState(() {});
@@ -139,12 +154,8 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
 
     await vault.saveItem(updatedItem);
 
-    _originalTitle = _titleController.text;
-    _originalContent = _contentController.text;
-    _originalTags = List<String>.from(_tags);
-    _originalFolderId = _folderId;
-    _originalFieldCount = _customFields.length;
-    _originalAttachmentCount = _attachments.length;
+    _originalSnapshot = _computeSnapshot();
+    _lastDirtyState = false;
 
     if (mounted) {
       setState(() => _isSaving = false);

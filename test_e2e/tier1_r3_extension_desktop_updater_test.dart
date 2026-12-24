@@ -416,8 +416,11 @@ void main() {
         parsed['policies']['ExtensionSettings'][ExtensionInstallerService.extensionId]['install_url'],
         'file:///tmp/fake/multipad-firefox.xpi',
       );
+      // S9 hardening: never globally disable Firefox extension signature checks
       expect(
-        parsed['policies']['Preferences']['xpinstall.signatures.required']['Value'],
+        (parsed['policies']['Preferences'] as Map?)
+                ?.containsKey('xpinstall.signatures.required') ??
+            false,
         isFalse,
       );
     });
@@ -811,7 +814,8 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(find.text('Update Available'), findsOneWidget);
-      expect(find.text('SHA-256 Verified'), findsOneWidget);
+      expect(find.text('SHA-256 Check Ready'), findsOneWidget);
+      expect(find.text('SHA-256 Verified'), findsNothing);
 
       await tester.pumpWidget(const SizedBox());
 

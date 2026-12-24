@@ -66,6 +66,43 @@ class QuickSearchDialog extends StatefulWidget {
     'ltd',
   };
 
+  /// Derives strict reverse-DNS candidate domains from an Android package name
+  /// (e.g. `com.github.android` -> `github.com`, `tr.com.garanti.cepsubesi` -> `garanti.com.tr`).
+  /// Never produces arbitrary substring tokens so `com.evil.pay` cannot match `paypal.com`.
+  static List<String> _deriveCandidateDomainsFromPackage(String pkg) {
+    final clean = pkg.trim().toLowerCase();
+    if (clean.isEmpty || !clean.contains('.')) return const [];
+    final segments = clean.split('.');
+    if (segments.length < 2) return const [];
+
+    final tld = segments[0];
+    if (!RegExp(r'^[a-z]{2,6}$').hasMatch(tld)) return const [];
+
+    final candidates = <String>[];
+    final second = segments[1];
+    if (RegExp(r'^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]?$').hasMatch(second) &&
+        second.length >= 2) {
+      final twoLabel = '$second.$tld';
+      final twoLabelRoot = BrowserBridgeService.extractETldPlusOne(twoLabel);
+      if (twoLabelRoot.isNotEmpty &&
+          !_packageNoiseTokens.contains(second)) {
+        candidates.add(twoLabel);
+      } else if (twoLabelRoot.isEmpty && segments.length >= 3) {
+        // Multi-part public suffix like tr.com.<brand> -> <brand>.com.tr
+        final third = segments[2];
+        if (RegExp(r'^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]?$').hasMatch(third) &&
+            third.length >= 2 &&
+            !_packageNoiseTokens.contains(third)) {
+          final threeLabel = '$third.$second.$tld';
+          if (BrowserBridgeService.extractETldPlusOne(threeLabel).isNotEmpty) {
+            candidates.add(threeLabel);
+          }
+        }
+      }
+    }
+    return candidates;
+  }
+
   /// Computes a match priority score for [item] against [ctx].
   /// Lower score = stronger match (`<= 3` means a strong context match; `>= 99` means no match).
   static int contextMatchScore(VaultItem item, QuickSearchContext ctx) {
@@ -90,30 +127,37 @@ class QuickSearchDialog extends StatefulWidget {
 
     final pkg = ctx.packageName?.toLowerCase().trim() ?? '';
     if (pkg.isNotEmpty) {
-      final webLower = item.website.toLowerCase();
-      if (webLower.contains(pkg)) {
+      // Exact Android package binding (e.g. androidapp://com.example.app or exact package)
+      final webLower = item.website.trim().toLowerCase();
+      if (webLower == pkg ||
+          webLower == 'androidapp://$pkg' ||
+          webLower == 'android://$pkg') {
         if (0 < best) best = 0;
       }
       for (final field in item.customFields) {
+        if (field.isHidden) continue;
         final valLower = field.value.toLowerCase().trim();
         if (valLower == pkg ||
-            (!field.isHidden && valLower.contains(pkg))) {
+            valLower == 'androidapp://$pkg' ||
+            valLower == 'android://$pkg') {
           if (0 < best) best = 0;
         }
       }
 
-      final tokens = pkg
-          .split(RegExp(r'[^a-z0-9]+'))
-          .where((t) => t.length >= 3 && !_packageNoiseTokens.contains(t))
-          .toList();
-      if (tokens.isNotEmpty) {
-        final siteHost = BrowserBridgeService.extractDomain(item.website);
-        final titleLower = item.title.toLowerCase();
-        for (final token in tokens) {
-          if (siteHost.contains(token)) {
-            if (1 < best) best = 1;
-          } else if (titleLower.contains(token)) {
-            if (2 < best) best = 2;
+      // Only derive reverse-DNS domain equivalence for native apps without a web domain
+      // so a browser's package name (e.g. org.mozilla.firefox) never matches vendor logins
+      // on unrelated websites.
+      if (dom.isEmpty) {
+        final derivedDomains = _deriveCandidateDomainsFromPackage(pkg);
+        for (final candidateDomain in derivedDomains) {
+          if (item.website.trim().isNotEmpty &&
+              BrowserBridgeService.isDomainMatch(candidateDomain, item.website)) {
+            final p = BrowserBridgeService.matchPriority(
+              candidateDomain,
+              item.website,
+            );
+            final adjusted = (p + 1).clamp(1, 3);
+            if (adjusted < best) best = adjusted;
           }
         }
       }
@@ -160,8 +204,6 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
 
   QuickSearchContext? _quickContext;
   bool _showAllItems = false;
-  bool _unlockedInDialog = false;
-  bool _autoFillDispatched = false;
   bool _isUnlocking = false;
   bool _usePinMode = true;
   bool _obscurePassword = true;
@@ -381,7 +423,6 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
 
   Future<void> _handleUnlockedTransition(AuthProvider auth) async {
     if (!auth.isUnlocked) return;
-    _unlockedInDialog = true;
     await NativeBridgeService.setVaultLockState(true);
     if (!mounted) return;
     final vault = context.read<VaultProvider>();
@@ -391,29 +432,6 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
         masterKey: auth.masterKey,
         isDuressMode: auth.isDuressMode,
       );
-    }
-    _maybeAutoFillAfterUnlock(auth, vault);
-  }
-
-  void _maybeAutoFillAfterUnlock(AuthProvider auth, VaultProvider vault) {
-    if (_autoFillDispatched ||
-        !_unlockedInDialog ||
-        !widget.autoFillSingleMatch ||
-        !(_quickContext?.quickFillPending ?? false) ||
-        !auth.isUnlocked ||
-        vault.isLoading ||
-        !Navigator.canPop(context)) {
-      return;
-    }
-    final strong =
-        QuickSearchDialog.findStrongContextMatches(vault.items, _quickContext!);
-    if (strong.length == 1) {
-      _autoFillDispatched = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && Navigator.canPop(context)) {
-          _performQuickFillAndReturn(strong.first);
-        }
-      });
     }
   }
 
@@ -474,7 +492,7 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
           ? _emailController.text.trim()
           : (auth.currentUserEmail ?? '');
       final pass = _passwordController.text;
-      if (email.isEmpty || pass.length < 8) {
+      if (email.isEmpty || pass.isEmpty) {
         setState(() {
           _isUnlocking = false;
           _unlockError = l10n.tr(
@@ -957,8 +975,6 @@ class _QuickSearchDialogState extends State<QuickSearchDialog> {
       _syncTotpTicker(false);
       return _buildLockedDialog(context, auth, theme, l10n);
     }
-
-    _maybeAutoFillAfterUnlock(auth, vault);
 
     final q = _queryController.text.trim().toLowerCase();
     final matches = _filterMatches(vault.items, q);

@@ -23,17 +23,28 @@ class PendingCaptureCoordinator {
     try {
       final auth = context.read<AuthProvider>();
       if (!auth.isUnlocked) return;
+      var authDuress = false;
+      try {
+        authDuress = auth.isDuressMode;
+      } on NoSuchMethodError {
+        authDuress = false;
+      }
+      if (authDuress) return;
 
       final vault = context.read<VaultProvider>();
-      if (vault.isLoading) return;
+      if (vault.isLoading || vault.isDuressMode) return;
 
       _isChecking = true;
 
       final pending = await NativeBridgeService.getPendingAutofillCredentials();
       if (pending.isEmpty) return;
 
+      var allProcessed = true;
       for (final captured in pending) {
-        if (!context.mounted) break;
+        if (!context.mounted) {
+          allProcessed = false;
+          break;
+        }
 
         final website = (captured['website'] as String? ?? '').trim();
         final username = (captured['username'] as String? ?? '').trim();
@@ -51,16 +62,21 @@ class PendingCaptureCoordinator {
           continue;
         }
 
-        if (context.mounted) {
-          await PendingCaptureDialog.show(
-            context,
-            captured: captured,
-            existingItem: existing,
-          );
+        if (!context.mounted) {
+          allProcessed = false;
+          break;
         }
+        await PendingCaptureDialog.show(
+          context,
+          captured: captured,
+          existingItem: existing,
+        );
       }
 
-      await NativeBridgeService.clearPendingAutofillCredentials();
+      // Only clear pending native queue when every queued capture was processed
+      if (allProcessed) {
+        await NativeBridgeService.clearPendingAutofillCredentials();
+      }
     } catch (e) {
       debugPrint('PendingCaptureCoordinator.checkAndShow error: $e');
     } finally {

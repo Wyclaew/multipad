@@ -145,15 +145,31 @@ test('getStoredConfig prefers session token while still reading bridgeUrl from l
   assert.equal(cfg.bridgeUrl, 'http://127.0.0.1:49999');
 });
 
-test('setStoredToken and clearStoredToken update both session and local storage', async () => {
-  const { bg, sessionStorage, localStorage } = loadBackground();
+test('setStoredToken stores token in session storage only (never plaintext local storage) and clearStoredToken purges both', async () => {
+  const { bg, sessionStorage, localStorage } = loadBackground({
+    localInitial: { pairingToken: 'legacy-plaintext-tok' },
+  });
   await bg.setStoredToken('tok-123');
   assert.equal(sessionStorage._store.pairingToken, 'tok-123');
-  assert.equal(localStorage._store.pairingToken, 'tok-123');
+  assert.equal(localStorage._store.pairingToken, undefined);
 
   await bg.clearStoredToken();
   assert.equal(sessionStorage._store.pairingToken, undefined);
   assert.equal(localStorage._store.pairingToken, undefined);
+});
+
+test('getStoredConfig rejects non-loopback bridgeUrl and falls back to DEFAULT_BRIDGE_URL', async () => {
+  const { bg } = loadBackground({
+    sessionInitial: { pairingToken: 'sess-tok' },
+    localInitial: { bridgeUrl: 'https://evil.example.com:48292' },
+  });
+  const cfg = await bg.getStoredConfig();
+  assert.equal(cfg.bridgeUrl, bg.DEFAULT_BRIDGE_URL);
+  assert.equal(bg.isValidBridgeUrl('http://127.0.0.1:48292'), true);
+  assert.equal(bg.isValidBridgeUrl('http://localhost:49999'), true);
+  assert.equal(bg.isValidBridgeUrl('https://attacker.com:48292'), false);
+  assert.equal(bg.isValidBridgeUrl('http://127.0.0.1:80'), false);
+  assert.equal(bg.isValidBridgeUrl('http://user:pass@127.0.0.1:48292'), false);
 });
 
 test('fetchBridgeStatus uses /api/v1/status and only falls back to /status on 404 or network error', async () => {
@@ -275,7 +291,7 @@ test('tryAutoPairFromInstallTabs deduplicates concurrent calls against single-us
   assert.equal(r2.success, true);
   assert.equal(r3.success, true);
   assert.equal(sessionStorage._store.pairingToken, 'auto-paired-token');
-  assert.equal(localStorage._store.pairingToken, 'auto-paired-token');
+  assert.equal(localStorage._store.pairingToken, undefined);
 });
 
 test('queryCredentials and captureCredential clear token on 401 and report locked on 423', async () => {

@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:multipad/l10n/app_localizations.dart';
 import 'package:multipad/services/browser_bridge_service.dart';
+import 'package:multipad/services/clipboard_service.dart';
 import 'package:multipad/services/extension_installer_service.dart';
 
 /// Self-contained modal bottom sheet / dialog content for 1-step storeless
@@ -141,7 +141,9 @@ class _ExtensionSetupSheetState extends State<ExtensionSetupSheet> {
   }
 
   Future<void> _openInstallPage(int port) async {
-    final uri = Uri.parse('http://127.0.0.1:$port/api/v1/extension/install');
+    if (port < 1024 || port > 65535) return;
+    final uri = Uri.tryParse('http://127.0.0.1:$port/api/v1/extension/install');
+    if (uri == null || uri.scheme != 'http' || uri.host != '127.0.0.1') return;
     _bridge?.armAutoPairing();
     if (widget.launchUrlOverride != null) {
       await widget.launchUrlOverride!(uri);
@@ -191,7 +193,8 @@ class _ExtensionSetupSheetState extends State<ExtensionSetupSheet> {
   }
 
   Future<void> _copyPin(String pin) async {
-    await Clipboard.setData(ClipboardData(text: pin));
+    if (pin.trim().isEmpty || pin == '------') return;
+    await ClipboardService.copySecurely(pin, timeoutSeconds: 60);
     _copyTimer?.cancel();
     if (mounted) setState(() => _pinCopied = true);
     _copyTimer = Timer(const Duration(seconds: 2), () {
@@ -488,8 +491,11 @@ class _ExtensionSetupSheetState extends State<ExtensionSetupSheet> {
                   ),
                 ),
                 IconButton(
+                  key: const ValueKey('setup_sheet_copy_pin_btn'),
                   tooltip: l10n.copy,
-                  onPressed: () => _copyPin(pairingCode),
+                  onPressed: bridge == null || pairingCode == '------'
+                      ? null
+                      : () => _copyPin(pairingCode),
                   icon: Icon(_pinCopied ? Icons.check : Icons.copy),
                 ),
                 IconButton(

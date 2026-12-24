@@ -84,16 +84,25 @@ void main() {
 
         // Override localIps check via direct loopback test + QR roundtrip test
         final qr = session.buildQrPairingUri();
-        expect(qr.startsWith('MPPAIR:v1:'), isTrue);
+        expect(qr.startsWith('MPPAIR:v2:'), isTrue);
         final parsedQr = PairingService.parseQrPairingUri(qr);
         expect(parsedQr, isNotNull);
-        expect(parsedQr!.port, session.serverPort);
+        expect(parsedQr!.protocolVersion, 2);
+        expect(parsedQr.port, session.serverPort);
         expect(parsedQr.pin, session.pin);
+        expect(parsedQr.expectedHostPubKeyFingerprint, isNotNull);
+        expect(parsedQr.qrSecret, isNotNull);
+
+        // Legacy v1 QR downgrade must be rejected strictly (S8)
+        final legacyQr = PairingService.parseQrPairingUri('MPPAIR:v1:127.0.0.1:45678:123456');
+        expect(legacyQr, isNull);
 
         final received = await pairing.connectAndPairAny(
           hostIps: ['127.0.0.1'],
           port: session.serverPort!,
           pin: session.pin,
+          expectedHostPubKeyFingerprint: parsedQr.expectedHostPubKeyFingerprint,
+          qrSecret: parsedQr.qrSecret,
         );
 
         expect(received.email, payload.email);
@@ -139,24 +148,24 @@ void main() {
       }
     });
 
-    test('createEncryptedSetupToken rejects < 6 chars and accepts 6 chars', () async {
+    test('createEncryptedSetupToken rejects < 10 chars and accepts >= 10 chars', () async {
       await expectLater(
         () => pairing.createEncryptedSetupToken(
           payload: samplePayload(),
-          passphrase: '1234',
+          passphrase: '123456',
         ),
         throwsException,
       );
 
       final token = await pairing.createEncryptedSetupToken(
         payload: samplePayload(),
-        passphrase: '123456',
+        passphrase: '1234567890',
       );
       expect(token.startsWith('MPSETUP:'), isTrue);
 
       final decoded = await pairing.parseEncryptedSetupToken(
         token: token,
-        passphrase: '123456',
+        passphrase: '1234567890',
       );
       expect(decoded.email, 'user@example.com');
     });

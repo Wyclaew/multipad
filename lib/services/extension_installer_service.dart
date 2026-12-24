@@ -478,16 +478,13 @@ class ExtensionInstallerService {
     };
     policies['ExtensionSettings'] = extSettings;
 
+    // Security hardening (S9): Never globally disable Firefox's extension signature
+    // enforcement (`xpinstall.signatures.required = false`), even if requested via
+    // legacy parameter `disableSignatureCheckForUnlisted`.
     if (disableSignatureCheckForUnlisted) {
-      final rawPrefs = policies['Preferences'];
-      final prefs = rawPrefs is Map
-          ? rawPrefs.map((k, v) => MapEntry(k.toString(), v))
-          : <String, dynamic>{};
-      prefs['xpinstall.signatures.required'] = <String, dynamic>{
-        'Value': false,
-        'Status': 'locked',
-      };
-      policies['Preferences'] = prefs;
+      debugPrint(
+        'ExtensionInstallerService: ignoring deprecated disableSignatureCheckForUnlisted to preserve browser extension signature security.',
+      );
     }
 
     root['policies'] = policies;
@@ -501,6 +498,23 @@ class ExtensionInstallerService {
     if (path == null) return false;
     await Clipboard.setData(ClipboardData(text: path));
     return true;
+  }
+
+  static String? _resolveWindowsBrowserExecutable(List<String> relativeCandidates) {
+    final env = Platform.environment;
+    final roots = <String>[
+      if ((env['ProgramFiles'] ?? '').isNotEmpty) env['ProgramFiles']!,
+      if ((env['ProgramFiles(x86)'] ?? '').isNotEmpty) env['ProgramFiles(x86)']!,
+      if ((env['LocalAppData'] ?? env['LOCALAPPDATA'] ?? '').isNotEmpty)
+        (env['LocalAppData'] ?? env['LOCALAPPDATA'])!,
+    ];
+    for (final root in roots) {
+      for (final rel in relativeCandidates) {
+        final full = p.windows.join(root, rel);
+        if (File(full).existsSync()) return full;
+      }
+    }
+    return null;
   }
 
   /// Launches Firefox directly to about:debugging#/runtime/this-firefox
@@ -519,8 +533,16 @@ class ExtensionInstallerService {
       } catch (_) {}
     } else if (Platform.isWindows) {
       try {
-        final result = await Process.run('cmd', ['/c', 'start', '""', 'firefox', url]);
-        if (result.exitCode == 0) return true;
+        // Launch browser executable directly without cmd.exe shell interpolation.
+        final exe = _resolveWindowsBrowserExecutable(const [
+          r'Mozilla Firefox\firefox.exe',
+          r'Firefox Developer Edition\firefox.exe',
+          r'Firefox Nightly\firefox.exe',
+        ]);
+        if (exe != null) {
+          await Process.start(exe, [url], mode: ProcessStartMode.detached);
+          return true;
+        }
       } catch (_) {}
     } else if (Platform.isLinux) {
       try {
@@ -531,11 +553,14 @@ class ExtensionInstallerService {
 
     try {
       final activePort = BrowserBridgeService.instance?.boundPort;
-      final port = (activePort != null && activePort > 0)
+      final port = (activePort != null && activePort >= 1024 && activePort <= 65535)
           ? activePort
           : BrowserBridgeService.defaultPort;
-      final uri = Uri.parse('http://127.0.0.1:$port/api/v1/extension/install');
-      return await launchUrl(uri);
+      final uri = Uri.tryParse('http://127.0.0.1:$port/api/v1/extension/install');
+      if (uri == null || uri.scheme != 'http' || uri.host != '127.0.0.1') {
+        return false;
+      }
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
     } catch (_) {
       return false;
     }
@@ -558,8 +583,21 @@ class ExtensionInstallerService {
       } catch (_) {}
     } else if (Platform.isWindows) {
       try {
-        final result = await Process.run('cmd', ['/c', 'start', '""', appName, url]);
-        if (result.exitCode == 0) return true;
+        // Launch browser executable directly without cmd.exe shell interpolation.
+        final exe = _resolveWindowsBrowserExecutable(
+          isEdge
+              ? const [
+                  r'Microsoft\Edge\Application\msedge.exe',
+                ]
+              : const [
+                  r'Google\Chrome\Application\chrome.exe',
+                  r'BraveSoftware\Brave-Browser\Application\brave.exe',
+                ],
+        );
+        if (exe != null) {
+          await Process.start(exe, [url], mode: ProcessStartMode.detached);
+          return true;
+        }
       } catch (_) {}
     }
     return false;
@@ -699,17 +737,17 @@ class ExtensionInstallerService {
         }
       }
 
-      // Elevated fallback when direct write is denied by OS permissions
-      Directory? tmpDir;
+      // Elevated fallback when direct write is denied by OS permissions.
+      // Inline base64 payload + atomic non-symlink write eliminates user-writable temp-file TOCTOU.
       try {
-        tmpDir = Directory.systemTemp.createTempSync('multipad_fx_policy_');
-        final tmpFile = File(p.join(tmpDir.path, 'policies.json'));
-        tmpFile.writeAsStringSync(mergedJson);
+        final payloadB64 = base64Encode(utf8.encode(mergedJson));
 
         if (useMacOS) {
           final parentDir = p.posix.dirname(policyPath);
+          final qParent = _escapeShellSingleQuote(parentDir);
+          final qPolicy = _escapeShellSingleQuote(policyPath);
           final shellCmd =
-              "mkdir -p '${_escapeShellSingleQuote(parentDir)}' && cp '${_escapeShellSingleQuote(tmpFile.path)}' '${_escapeShellSingleQuote(policyPath)}' && chmod 644 '${_escapeShellSingleQuote(policyPath)}'";
+              "umask 022 && mkdir -p '$qParent' && [ ! -L '$qPolicy' ] && tmp_out=\$(mktemp '$qParent/.policies.tmp.XXXXXX') && printf '%s' '$payloadB64' | base64 -D > \"\$tmp_out\" && chmod 644 \"\$tmp_out\" && mv -f \"\$tmp_out\" '$qPolicy'";
           final result = await runner('osascript', [
             '-e',
             'do shell script "${_escapeAppleScriptString(shellCmd)}" with administrator privileges',
@@ -720,8 +758,10 @@ class ExtensionInstallerService {
           }
         } else if (useWindows) {
           final parentDir = p.windows.dirname(policyPath);
+          final psParent = _escapePowerShellSingleQuote(parentDir);
+          final psPolicy = _escapePowerShellSingleQuote(policyPath);
           final psCmd =
-              "New-Item -ItemType Directory -Force -Path '${_escapePowerShellSingleQuote(parentDir)}' | Out-Null; Copy-Item -Force -Path '${_escapePowerShellSingleQuote(tmpFile.path)}' -Destination '${_escapePowerShellSingleQuote(policyPath)}'";
+              "New-Item -ItemType Directory -Force -Path '$psParent' | Out-Null; \$bytes = [Convert]::FromBase64String('$payloadB64'); [System.IO.File]::WriteAllBytes('$psPolicy', \$bytes)";
           final encodedCmd = _encodePowerShellUtf16LeBase64(psCmd);
           final result = await runner('powershell', [
             '-NoProfile',
@@ -734,8 +774,10 @@ class ExtensionInstallerService {
           }
         } else if (useLinux) {
           final parentDir = p.posix.dirname(policyPath);
+          final qParent = _escapeShellSingleQuote(parentDir);
+          final qPolicy = _escapeShellSingleQuote(policyPath);
           final shellCmd =
-              "mkdir -p '${_escapeShellSingleQuote(parentDir)}' && cp '${_escapeShellSingleQuote(tmpFile.path)}' '${_escapeShellSingleQuote(policyPath)}' && chmod 644 '${_escapeShellSingleQuote(policyPath)}'";
+              "umask 022 && mkdir -p '$qParent' && [ ! -L '$qPolicy' ] && tmp_out=\$(mktemp '$qParent/.policies.tmp.XXXXXX') && printf '%s' '$payloadB64' | base64 -d > \"\$tmp_out\" && chmod 644 \"\$tmp_out\" && mv -f \"\$tmp_out\" '$qPolicy'";
           final result = await runner('pkexec', ['sh', '-c', shellCmd]);
           if (result.exitCode == 0 &&
               (processRunner != null || File(policyPath).existsSync())) {
@@ -744,10 +786,6 @@ class ExtensionInstallerService {
         }
       } catch (e) {
         debugPrint('installFirefoxPolicy elevation error: $e');
-      } finally {
-        try {
-          tmpDir?.deleteSync(recursive: true);
-        } catch (_) {}
       }
     }
 
@@ -873,11 +911,15 @@ class ExtensionInstallerService {
         final result = await Process.run('open', ['-a', target.installDir, url]);
         if (result.exitCode == 0) return true;
       } else if (Platform.isWindows) {
-        final result = await Process.run(
-          'cmd',
-          ['/c', 'start', '""', target.executablePath, url],
-        );
-        if (result.exitCode == 0) return true;
+        // Launch target Firefox binary directly without cmd.exe shell interpolation.
+        if (File(target.executablePath).existsSync()) {
+          await Process.start(
+            target.executablePath,
+            [url],
+            mode: ProcessStartMode.detached,
+          );
+          return true;
+        }
       } else if (Platform.isLinux) {
         final result = await Process.run(target.executablePath, [url]);
         if (result.exitCode == 0) return true;
@@ -885,7 +927,13 @@ class ExtensionInstallerService {
     } catch (_) {}
 
     try {
-      return await launchUrl(Uri.parse(url));
+      final uri = Uri.tryParse(url.trim());
+      if (uri == null ||
+          (uri.scheme != 'http' && uri.scheme != 'https') ||
+          uri.host.isEmpty) {
+        return false;
+      }
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
     } catch (_) {
       return false;
     }

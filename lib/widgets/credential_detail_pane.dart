@@ -28,6 +28,53 @@ class CredentialDetailPane extends StatefulWidget {
     this.onToggleFavorite,
   });
 
+  /// Parses a user-supplied URL for safe external launching.
+  /// Only permits `http` and `https` URIs with a non-empty host.
+  /// Defaults scheme-less loopback hosts (`localhost`, `127.0.0.1`, `[::1]`)
+  /// to `http://` and all other scheme-less hosts to `https://`.
+  /// Rejects non-HTTP schemes with or without `://` (e.g. `javascript:`,
+  /// `mailto:`, `tel:`, `data:`, `file:`, `smb:`), protocol-relative URLs,
+  /// and control characters.
+  static Uri? parseSafeExternalUri(String raw) {
+    final clean = raw.trim();
+    if (clean.isEmpty ||
+        clean.startsWith('//') ||
+        RegExp(r'[\x00-\x1F\x7F]').hasMatch(clean)) {
+      return null;
+    }
+
+    final String candidate;
+    if (RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(clean)) {
+      candidate = clean;
+    } else {
+      final firstDelim = clean.indexOf(RegExp(r'[/?#]'));
+      final authorityPart =
+          firstDelim == -1 ? clean : clean.substring(0, firstDelim);
+      if (authorityPart.contains(':')) {
+        final isBareHostPort = RegExp(
+          r'^(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d{1,5}$',
+          caseSensitive: false,
+        ).hasMatch(authorityPart);
+        final isBracketedIpv6 = RegExp(
+          r'^\[[0-9a-fA-F:]+\](?::\d{1,5})?$',
+        ).hasMatch(authorityPart);
+        if (!isBareHostPort && !isBracketedIpv6) return null;
+      }
+      final isBareLoopback = RegExp(
+        r'^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$',
+        caseSensitive: false,
+      ).hasMatch(authorityPart);
+      candidate = '${isBareLoopback ? 'http' : 'https'}://$clean';
+    }
+
+    final uri = Uri.tryParse(candidate);
+    if (uri == null) return null;
+    if (uri.scheme != 'https' && uri.scheme != 'http') return null;
+    if (uri.host.isEmpty || uri.host.contains(RegExp(r'\s'))) return null;
+    if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) return null;
+    return uri;
+  }
+
   @override
   State<CredentialDetailPane> createState() => _CredentialDetailPaneState();
 }
@@ -35,7 +82,10 @@ class CredentialDetailPane extends StatefulWidget {
 class _CredentialDetailPaneState extends State<CredentialDetailPane> {
   bool _isPasswordMasked = true;
   bool _fallbackSecretMasked = true;
+  bool _isCardNumberMasked = true;
   bool _isCardCvvMasked = true;
+  bool _isIdNumberMasked = true;
+  bool _isLicenseKeyMasked = true;
   bool _isSeedPhraseMasked = true;
   bool _isWifiPasswordMasked = true;
   bool _isServerPasswordMasked = true;
@@ -58,7 +108,10 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.item.id != widget.item.id) {
       _isPasswordMasked = true;
+      _isCardNumberMasked = true;
       _isCardCvvMasked = true;
+      _isIdNumberMasked = true;
+      _isLicenseKeyMasked = true;
       _isSeedPhraseMasked = true;
       _isWifiPasswordMasked = true;
       _isServerPasswordMasked = true;
@@ -122,9 +175,7 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
   }
 
   Future<void> _openUrl(String url) async {
-    final clean = url.trim();
-    if (clean.isEmpty) return;
-    final uri = Uri.tryParse(clean.contains('://') ? clean : 'https://$clean');
+    final uri = CredentialDetailPane.parseSafeExternalUri(url);
     if (uri != null && await canLaunchUrl(uri)) {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
     }
@@ -405,7 +456,7 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
       chips.add(
         ActionChip(
           avatar: const Icon(Icons.timer_outlined, size: 16),
-          label: Text('TOTP (${_currentTotp!})'),
+          label: Text('TOTP (${TotpService.formatCode(_currentTotp!)})'),
           onPressed: () => _copySecure(_currentTotp!, 'TOTP 2FA Kodu'),
         ),
       );
@@ -705,7 +756,7 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
                         const SizedBox(height: 2),
                         SelectableText(
                           _currentTotp != null
-                              ? '${_currentTotp!.substring(0, 3)} ${_currentTotp!.substring(3)}'
+                              ? TotpService.formatCode(_currentTotp!)
                               : '------',
                           style: theme.textTheme.titleMedium?.copyWith(
                             fontFamily: 'monospace',
@@ -1032,6 +1083,10 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
             context: context,
             label: l10n.tr('Kart Numarası', 'Card Number'),
             value: item.cardNumber,
+            isSensitive: true,
+            isMasked: _isCardNumberMasked,
+            onToggleMask: () =>
+                setState(() => _isCardNumberMasked = !_isCardNumberMasked),
             onCopy: () => _copySecure(item.cardNumber, l10n.tr('Kart Numarası', 'Card Number')),
           ),
         if (item.cardHolder.isNotEmpty)
@@ -1113,6 +1168,10 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
             context: context,
             label: l10n.tr('Kimlik / Pasaport No', 'ID / Passport Number'),
             value: item.idNumber,
+            isSensitive: true,
+            isMasked: _isIdNumberMasked,
+            onToggleMask: () =>
+                setState(() => _isIdNumberMasked = !_isIdNumberMasked),
             onCopy: () => _copySecure(item.idNumber, l10n.tr('Kimlik No', 'ID Number')),
           ),
       ],
@@ -1135,6 +1194,10 @@ class _CredentialDetailPaneState extends State<CredentialDetailPane> {
             context: context,
             label: l10n.tr('Lisans Anahtarı', 'License Key'),
             value: item.licenseKey,
+            isSensitive: true,
+            isMasked: _isLicenseKeyMasked,
+            onToggleMask: () =>
+                setState(() => _isLicenseKeyMasked = !_isLicenseKeyMasked),
             onCopy: () => _copySecure(item.licenseKey, l10n.tr('Lisans Anahtarı', 'License Key')),
           ),
       ],

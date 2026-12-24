@@ -445,8 +445,8 @@ invalid line ignored
     });
   });
 
-  group('AuthProvider Quick PIN 4-12 digits & logout cleanup', () {
-    test('supports 10-digit Quick PIN setup and unlock, rejects <4 and >12 digits', () async {
+  group('AuthProvider Quick PIN 6-12 digits & logout cleanup', () {
+    test('supports 10-digit Quick PIN setup and unlock, rejects <6 and >12 digits', () async {
       final auth = AuthProvider();
       final registered = await auth.register(
         email: 'pinuser@example.com',
@@ -457,6 +457,7 @@ invalid line ignored
       expect(auth.isUnlocked, isTrue);
 
       expect(await auth.enableQuickPin('123'), isFalse);
+      expect(await auth.enableQuickPin('12345'), isFalse);
       expect(await auth.enableQuickPin('1234567890123'), isFalse);
 
       final enabled = await auth.enableQuickPin('1234567890');

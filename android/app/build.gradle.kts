@@ -72,8 +72,24 @@ android {
     buildTypes {
         release {
             val releaseConfig = signingConfigs.findByName("release")
-            signingConfig = releaseConfig ?: signingConfigs.getByName("debug")
+            if (releaseConfig != null) {
+                signingConfig = releaseConfig
+            }
         }
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val hasReleaseArtifactTask = allTasks.any { task ->
+        val name = task.name.lowercase()
+        (name.contains("assemblerelease") || name.contains("bundlerelease") || name.contains("packagerelease"))
+    }
+    val allowUnsigned = (project.findProperty("allowUnsignedRelease") as? String)?.equals("true", ignoreCase = true) == true
+    if (hasReleaseArtifactTask && android.signingConfigs.findByName("release") == null && !allowUnsigned) {
+        throw GradleException(
+            "Release build requires signing credentials (ANDROID_KEYSTORE_PATH, ANDROID_STORE_PASSWORD, " +
+                "ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Refusing to fall back to debug signing key.",
+        )
     }
 }
 
@@ -89,6 +105,7 @@ flutter {
 
 dependencies {
     implementation("androidx.autofill:autofill:1.1.0")
+    implementation("androidx.biometric:biometric:1.1.0")
     testImplementation("junit:junit:4.13.2")
 }
 

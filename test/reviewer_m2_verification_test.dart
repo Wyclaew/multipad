@@ -108,7 +108,9 @@ void main() {
     test('exact host matches and case-insensitivity', () {
       expect(BrowserBridgeService.isDomainMatch('example.com', 'example.com'), isTrue);
       expect(BrowserBridgeService.isDomainMatch('EXAMPLE.COM', 'example.com'), isTrue);
-      expect(BrowserBridgeService.isDomainMatch('http://example.com:8080/path', 'https://example.com'), isTrue);
+      expect(BrowserBridgeService.isDomainMatch('https://example.com:8443/path', 'https://example.com'), isTrue);
+      // HTTPS -> HTTP downgrade on non-loopback domains MUST be rejected
+      expect(BrowserBridgeService.isDomainMatch('http://example.com:8080/path', 'https://example.com'), isFalse);
     });
 
     test('bidirectional subdomain and root matching', () {

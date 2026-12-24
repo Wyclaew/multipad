@@ -103,7 +103,7 @@ class MultiPadAutofillService : AutofillService() {
         // Active context (current visible step)
         val structure = contexts.last().structure
         val pkgName = structure.activityComponent?.packageName?.lowercase(Locale.US) ?: ""
-        val isBrowser = EntryMatcher.isBrowserPackage(pkgName)
+        val isBrowser = AndroidBrowserVerifier.isVerifiedBrowserPackage(applicationContext, pkgName)
         val parsed = ParsedFields()
         traverseStructure(structure, parsed, isBrowser)
 
@@ -133,7 +133,14 @@ class MultiPadAutofillService : AutofillService() {
             return
         }
 
-        val allEntries = AutofillCryptoStore.loadEntries(applicationContext)
+        val isVaultUnlocked = AutofillLockPolicy.canServeCredentials(
+            AutofillCryptoStore.isVaultUnlocked(),
+        )
+        val allEntries = if (isVaultUnlocked) {
+            AutofillCryptoStore.loadEntries(applicationContext)
+        } else {
+            emptyList()
+        }
 
         // Feature 16: Multi-step context aggregation in onFillRequest
         // If current step is password-only (Step 2), look backwards across prior contexts for Step 1 username
@@ -275,9 +282,9 @@ class MultiPadAutofillService : AutofillService() {
                 ).distinct()
 
             if (allFieldIds.isNotEmpty()) {
-                val isCacheEmpty = allEntries.isEmpty()
-                val promptTitle = if (isCacheEmpty) "MultiPad'i Aç" else "MultiPad'de Ara"
-                val promptSubtitle = if (isCacheEmpty) {
+                val isLockedOrEmpty = !isVaultUnlocked || allEntries.isEmpty()
+                val promptTitle = if (isLockedOrEmpty) "MultiPad'i Aç" else "MultiPad'de Ara"
+                val promptSubtitle = if (isLockedOrEmpty) {
                     "Kasa kilidini açın ve doldurun"
                 } else {
                     "Eşleşen kayıt seçin"
@@ -290,22 +297,37 @@ class MultiPadAutofillService : AutofillService() {
                     setViewVisibility(R.id.autofill_item_badge, View.GONE)
                 }
 
-                val authIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                val authIntent = Intent(
+                    applicationContext,
+                    InternalAutofillTrampolineActivity::class.java,
+                ).apply {
                     putExtra(MainActivity.EXTRA_MULTIPAD_ACTION, MainActivity.ACTION_QUICK_SEARCH)
                     putExtra(MainActivity.EXTRA_FILTER_PACKAGE, pkgName)
                     parsed.webDomains.firstOrNull()?.let {
                         putExtra(MainActivity.EXTRA_FILTER_DOMAIN, it)
                     }
-                    putExtra(MainActivity.EXTRA_QUICK_FILL_PENDING, false)
+                    putExtra(MainActivity.EXTRA_QUICK_FILL_PENDING, true)
                     putExtra(MainActivity.EXTRA_HAS_PASSWORD_FIELD, parsed.passwordIds.isNotEmpty())
                     putExtra(
                         MainActivity.EXTRA_HAS_OTP_FIELD,
                         parsed.singleOtpIds.isNotEmpty() || validSplitOtpBoxes.isNotEmpty(),
                     )
-                    addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                    putExtra(MainActivity.EXTRA_AUTOFILL_AUTH_MODE, true)
+                    putParcelableArrayListExtra(
+                        MainActivity.EXTRA_AUTOFILL_USERNAME_IDS,
+                        ArrayList(parsed.usernameIds),
+                    )
+                    putParcelableArrayListExtra(
+                        MainActivity.EXTRA_AUTOFILL_PASSWORD_IDS,
+                        ArrayList(parsed.passwordIds),
+                    )
+                    putParcelableArrayListExtra(
+                        MainActivity.EXTRA_AUTOFILL_SINGLE_OTP_IDS,
+                        ArrayList(parsed.singleOtpIds),
+                    )
+                    putParcelableArrayListExtra(
+                        MainActivity.EXTRA_AUTOFILL_SPLIT_OTP_IDS,
+                        ArrayList(validSplitOtpBoxes.map { it.id }),
                     )
                 }
 
@@ -379,12 +401,13 @@ class MultiPadAutofillService : AutofillService() {
         val extracted = ExtractedSaveData()
         val latestStructure = contexts.last().structure
         val pkgName = latestStructure.activityComponent?.packageName?.lowercase(Locale.US) ?: ""
-        val isBrowser = EntryMatcher.isBrowserPackage(pkgName)
+        val isBrowser = AndroidBrowserVerifier.isVerifiedBrowserPackage(applicationContext, pkgName)
 
         // Iterate backwards across all contexts so Step 1 username is recovered if Step 2 only had password
         for (context in contexts.reversed()) {
             val ctxPkg = context.structure.activityComponent?.packageName?.lowercase(Locale.US) ?: pkgName
-            traverseStructureForSave(context.structure, extracted, EntryMatcher.isBrowserPackage(ctxPkg))
+            val ctxIsBrowser = AndroidBrowserVerifier.isVerifiedBrowserPackage(applicationContext, ctxPkg)
+            traverseStructureForSave(context.structure, extracted, ctxIsBrowser)
             if (extracted.password.isNotBlank() && extracted.username.isNotBlank()) {
                 break
             }
@@ -469,11 +492,13 @@ class MultiPadAutofillService : AutofillService() {
         out: ExtractedSaveData,
         isBrowser: Boolean,
     ) {
-        val domain = node.webDomain
-        if (!domain.isNullOrBlank()) {
-            val clean = DomainExtractor.extractCleanHost(domain)
-            if (clean != null) {
-                out.webDomains.add(clean)
+        if (WebDomainPolicy.shouldTrustWebDomain(isBrowser)) {
+            val domain = node.webDomain
+            if (!domain.isNullOrBlank()) {
+                val clean = DomainExtractor.extractCleanHost(domain)
+                if (clean != null) {
+                    out.webDomains.add(clean)
+                }
             }
         }
 
@@ -525,11 +550,13 @@ class MultiPadAutofillService : AutofillService() {
         out: ParsedFields,
         isBrowser: Boolean,
     ) {
-        val domain = node.webDomain
-        if (!domain.isNullOrBlank()) {
-            val clean = DomainExtractor.extractCleanHost(domain)
-            if (clean != null) {
-                out.webDomains.add(clean)
+        if (WebDomainPolicy.shouldTrustWebDomain(isBrowser)) {
+            val domain = node.webDomain
+            if (!domain.isNullOrBlank()) {
+                val clean = DomainExtractor.extractCleanHost(domain)
+                if (clean != null) {
+                    out.webDomains.add(clean)
+                }
             }
         }
 

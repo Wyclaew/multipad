@@ -1,5 +1,6 @@
 package com.multipad.multipad
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -12,12 +13,19 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.provider.Settings
+import android.service.autofill.Dataset
 import android.view.WindowManager
+import android.view.autofill.AutofillId
+import android.view.autofill.AutofillManager
+import android.view.autofill.AutofillValue
+import android.widget.RemoteViews
+import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.security.MessageDigest
 
 class MainActivity : FlutterFragmentActivity() {
     companion object {
@@ -29,12 +37,24 @@ class MainActivity : FlutterFragmentActivity() {
         const val EXTRA_QUICK_FILL_PENDING = "EXTRA_QUICK_FILL_PENDING"
         const val EXTRA_HAS_PASSWORD_FIELD = "EXTRA_HAS_PASSWORD_FIELD"
         const val EXTRA_HAS_OTP_FIELD = "EXTRA_HAS_OTP_FIELD"
+        const val EXTRA_INTERNAL_NONCE = "EXTRA_INTERNAL_NONCE"
+        const val EXTRA_AUTOFILL_AUTH_MODE = "EXTRA_AUTOFILL_AUTH_MODE"
+        const val EXTRA_AUTOFILL_USERNAME_IDS = "EXTRA_AUTOFILL_USERNAME_IDS"
+        const val EXTRA_AUTOFILL_PASSWORD_IDS = "EXTRA_AUTOFILL_PASSWORD_IDS"
+        const val EXTRA_AUTOFILL_SINGLE_OTP_IDS = "EXTRA_AUTOFILL_SINGLE_OTP_IDS"
+        const val EXTRA_AUTOFILL_SPLIT_OTP_IDS = "EXTRA_AUTOFILL_SPLIT_OTP_IDS"
     }
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var methodChannel: MethodChannel? = null
     private var pendingAction: String? = null
     private var pendingQuickSearchContext: Map<String, Any?>? = null
+    private var isAutofillAuthSession: Boolean = false
+    private var autofillUsernameIds: List<AutofillId> = emptyList()
+    private var autofillPasswordIds: List<AutofillId> = emptyList()
+    private var autofillSingleOtpIds: List<AutofillId> = emptyList()
+    private var autofillSplitOtpIds: List<AutofillId> = emptyList()
+    private var lastCopiedTimestampMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
@@ -55,6 +75,12 @@ class MainActivity : FlutterFragmentActivity() {
         }
         val action = intent.getStringExtra(EXTRA_MULTIPAD_ACTION)
         if (action == ACTION_QUICK_SEARCH) {
+            val nonce = intent.getStringExtra(EXTRA_INTERNAL_NONCE)
+            if (!InternalIntentAuthenticator.consumeAndVerify(nonce)) {
+                clearQuickSearchExtras(intent)
+                return
+            }
+            captureAutofillAuthFields(intent)
             val contextMap = extractAndClearQuickSearchContext(intent)
             val channel = methodChannel
             if (channel != null) {
@@ -89,9 +115,88 @@ class MainActivity : FlutterFragmentActivity() {
         }
         val action = launchIntent.getStringExtra(EXTRA_MULTIPAD_ACTION)
         if (action == ACTION_QUICK_SEARCH) {
+            val nonce = launchIntent.getStringExtra(EXTRA_INTERNAL_NONCE)
+            if (!InternalIntentAuthenticator.consumeAndVerify(nonce)) {
+                clearQuickSearchExtras(launchIntent)
+                return
+            }
+            captureAutofillAuthFields(launchIntent)
             pendingAction = action
             pendingQuickSearchContext = extractAndClearQuickSearchContext(launchIntent)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getAutofillIdListExtra(targetIntent: Intent, key: String): List<AutofillId> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return emptyList()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            targetIntent.getParcelableArrayListExtra(key, AutofillId::class.java) ?: emptyList()
+        } else {
+            targetIntent.getParcelableArrayListExtra<AutofillId>(key) ?: emptyList()
+        }
+    }
+
+    private fun captureAutofillAuthFields(targetIntent: Intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            targetIntent.getBooleanExtra(EXTRA_AUTOFILL_AUTH_MODE, false)
+        ) {
+            isAutofillAuthSession = true
+            autofillUsernameIds = getAutofillIdListExtra(targetIntent, EXTRA_AUTOFILL_USERNAME_IDS)
+            autofillPasswordIds = getAutofillIdListExtra(targetIntent, EXTRA_AUTOFILL_PASSWORD_IDS)
+            autofillSingleOtpIds = getAutofillIdListExtra(targetIntent, EXTRA_AUTOFILL_SINGLE_OTP_IDS)
+            autofillSplitOtpIds = getAutofillIdListExtra(targetIntent, EXTRA_AUTOFILL_SPLIT_OTP_IDS)
+        } else {
+            clearAutofillAuthSession()
+        }
+    }
+
+    private fun clearAutofillAuthSession() {
+        isAutofillAuthSession = false
+        autofillUsernameIds = emptyList()
+        autofillPasswordIds = emptyList()
+        autofillSingleOtpIds = emptyList()
+        autofillSplitOtpIds = emptyList()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildAutofillAuthDataset(payload: PendingQuickFillPayload): Dataset? {
+        val presentation = RemoteViews(packageName, R.layout.autofill_dataset_item).apply {
+            setImageViewResource(R.id.autofill_item_icon, R.mipmap.ic_launcher)
+            setTextViewText(R.id.autofill_item_title, "MultiPad")
+            setTextViewText(R.id.autofill_item_subtitle, payload.username.ifBlank { "MultiPad" })
+            setViewVisibility(R.id.autofill_item_badge, android.view.View.GONE)
+        }
+        val builder = Dataset.Builder(presentation)
+        var hasValue = false
+
+        if (payload.username.isNotEmpty()) {
+            for (id in autofillUsernameIds) {
+                builder.setValue(id, AutofillValue.forText(payload.username))
+                hasValue = true
+            }
+        }
+        if (payload.password.isNotEmpty()) {
+            for (id in autofillPasswordIds) {
+                builder.setValue(id, AutofillValue.forText(payload.password))
+                hasValue = true
+            }
+        }
+        val effectiveOtp = payload.otpCode.takeIf { it.isNotBlank() }
+            ?: TotpGenerator.generateCode(payload.totpSecret)
+        if (!effectiveOtp.isNullOrBlank()) {
+            if (autofillSplitOtpIds.size >= 2) {
+                val count = minOf(autofillSplitOtpIds.size, effectiveOtp.length)
+                for (i in 0 until count) {
+                    builder.setValue(autofillSplitOtpIds[i], AutofillValue.forText(effectiveOtp[i].toString()))
+                    hasValue = true
+                }
+            }
+            for (id in autofillSingleOtpIds) {
+                builder.setValue(id, AutofillValue.forText(effectiveOtp))
+                hasValue = true
+            }
+        }
+        return if (hasValue) builder.build() else null
     }
 
     private fun extractAndClearQuickSearchContext(targetIntent: Intent): Map<String, Any?> {
@@ -113,6 +218,12 @@ class MainActivity : FlutterFragmentActivity() {
         targetIntent.removeExtra(EXTRA_QUICK_FILL_PENDING)
         targetIntent.removeExtra(EXTRA_HAS_PASSWORD_FIELD)
         targetIntent.removeExtra(EXTRA_HAS_OTP_FIELD)
+        targetIntent.removeExtra(EXTRA_INTERNAL_NONCE)
+        targetIntent.removeExtra(EXTRA_AUTOFILL_AUTH_MODE)
+        targetIntent.removeExtra(EXTRA_AUTOFILL_USERNAME_IDS)
+        targetIntent.removeExtra(EXTRA_AUTOFILL_PASSWORD_IDS)
+        targetIntent.removeExtra(EXTRA_AUTOFILL_SINGLE_OTP_IDS)
+        targetIntent.removeExtra(EXTRA_AUTOFILL_SPLIT_OTP_IDS)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -138,6 +249,14 @@ class MainActivity : FlutterFragmentActivity() {
                     "setVaultLockState" -> {
                         val isUnlocked = call.argument<Boolean>("isUnlocked") ?: false
                         AutofillCryptoStore.setVaultUnlocked(isUnlocked)
+                        if (!isUnlocked) {
+                            MultiPadAccessibilityService.clearPendingQuickFill()
+                        }
+                        result.success(true)
+                    }
+
+                    "clearPendingQuickFillQueue" -> {
+                        MultiPadAccessibilityService.clearPendingQuickFill()
                         result.success(true)
                     }
 
@@ -147,13 +266,31 @@ class MainActivity : FlutterFragmentActivity() {
                             ?.mapNotNull { (k, v) -> (k as? String)?.let { it to v } }
                             ?.toMap()
                         val payload = PendingQuickFillPayload.fromMap(payloadMap)
-                        if (payload != null) {
-                            MultiPadAccessibilityService.queuePendingQuickFill(payload)
+
+                        if (isAutofillAuthSession && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val dataset = payload?.let { buildAutofillAuthDataset(it) }
+                            clearAutofillAuthSession()
+                            runOnUiThread {
+                                if (dataset != null) {
+                                    val reply = Intent().apply {
+                                        putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset)
+                                    }
+                                    setResult(Activity.RESULT_OK, reply)
+                                } else {
+                                    setResult(Activity.RESULT_CANCELED)
+                                }
+                                finish()
+                            }
+                            result.success(true)
+                        } else {
+                            if (payload != null) {
+                                MultiPadAccessibilityService.queuePendingQuickFill(payload)
+                            }
+                            runOnUiThread {
+                                moveTaskToBack(true)
+                            }
+                            result.success(true)
                         }
-                        runOnUiThread {
-                            moveTaskToBack(true)
-                        }
-                        result.success(true)
                     }
 
                     "setFlagSecure" -> {
@@ -182,6 +319,80 @@ class MainActivity : FlutterFragmentActivity() {
                             }
                         }
                         clipboard.setPrimaryClip(clip)
+                        lastCopiedTimestampMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            clipboard.primaryClipDescription?.timestamp ?: System.currentTimeMillis()
+                        } else {
+                            System.currentTimeMillis()
+                        }
+                        result.success(true)
+                    }
+
+                    "clearClipboard" -> {
+                        val expectedText = call.argument<String>("expectedText")
+                        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        try {
+                            var shouldClear = true
+                            val currentClip = try {
+                                clipboard.primaryClip
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (currentClip != null && currentClip.itemCount > 0 && expectedText != null) {
+                                val currentText = currentClip.getItemAt(0)?.coerceToText(this)?.toString()
+                                if (currentText != null) {
+                                    val a = currentText.toByteArray(Charsets.UTF_8)
+                                    val b = expectedText.toByteArray(Charsets.UTF_8)
+                                    shouldClear = MessageDigest.isEqual(a, b)
+                                }
+                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && lastCopiedTimestampMs > 0L) {
+                                val currentTs = clipboard.primaryClipDescription?.timestamp ?: 0L
+                                if (currentTs > 0L && currentTs > lastCopiedTimestampMs + 2_000L) {
+                                    shouldClear = false
+                                }
+                            }
+
+                            if (shouldClear) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                    clipboard.clearPrimaryClip()
+                                } else {
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                                }
+                                lastCopiedTimestampMs = 0L
+                            }
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+
+                    "storeBiometricMasterKeyHardware" -> {
+                        val mkB64 = call.argument<String>("masterKeyBase64") ?: ""
+                        val reason = call.argument<String>("reason") ?: "Biyometrik doğrulama"
+                        runOnUiThread {
+                            BiometricCryptoStore.storeMasterKey(
+                                activity = this,
+                                masterKeyBase64 = mkB64,
+                                reason = reason,
+                            ) { stored ->
+                                result.success(stored)
+                            }
+                        }
+                    }
+
+                    "retrieveBiometricMasterKeyHardware" -> {
+                        val reason = call.argument<String>("reason") ?: "Kasayı açmak için doğrulayın"
+                        runOnUiThread {
+                            BiometricCryptoStore.retrieveMasterKey(
+                                activity = this,
+                                reason = reason,
+                            ) { outcome ->
+                                result.success(outcome)
+                            }
+                        }
+                    }
+
+                    "clearBiometricMasterKeyHardware" -> {
+                        BiometricCryptoStore.clearMasterKey(applicationContext)
                         result.success(true)
                     }
 
@@ -327,9 +538,15 @@ class MainActivity : FlutterFragmentActivity() {
                             return@setMethodCallHandler
                         }
                         try {
-                            val file = File(path)
-                            if (!file.exists()) {
-                                result.error("NOT_FOUND", "APK dosyası bulunamadı.", null)
+                            val file = File(path).canonicalFile
+                            val allowedDir = File(cacheDir, "apk_updates").canonicalFile
+                            val allowedPrefix = allowedDir.path + File.separator
+                            if (!file.exists() ||
+                                !file.isFile ||
+                                !file.path.startsWith(allowedPrefix) ||
+                                !file.name.lowercase().endsWith(".apk")
+                            ) {
+                                result.error("INVALID_PATH", "APK dosyası doğrulanamadı.", null)
                                 return@setMethodCallHandler
                             }
 

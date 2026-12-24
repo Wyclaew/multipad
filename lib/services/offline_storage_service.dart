@@ -301,6 +301,23 @@ class OfflineStorageService {
     });
   }
 
+  /// Loads a single attachment row by [id], including soft-deleted tombstones (for Realtime dirty-check).
+  static Future<Map<String, dynamic>?> loadAttachmentRowIncludingDeleted(
+    String id,
+  ) async {
+    return _sync(() async {
+      final db = await DatabaseService.database;
+      final rows = await db.query(
+        'vault_attachments',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      return _attachmentRowToMap(rows.first);
+    });
+  }
+
   static Future<List<Map<String, dynamic>>> loadAttachmentsForItem(
     String itemId,
   ) async {

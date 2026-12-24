@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:uuid/uuid.dart';
 import '../l10n/app_localizations.dart';
 import '../models/vault_item.dart';
 import '../providers/settings_provider.dart';
@@ -26,6 +27,7 @@ class WifiEditorScreen extends StatefulWidget {
 }
 
 class _WifiEditorScreenState extends State<WifiEditorScreen> {
+  late final String _itemId;
   late TextEditingController _titleController;
   late TextEditingController _ssidController;
   late TextEditingController _passwordController;
@@ -42,22 +44,40 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
   late bool _isPinned;
   bool _obscurePassword = true;
   bool _isSaving = false;
+  bool _lastDirtyState = false;
 
-  late String _originalTitle;
-  late String _originalSsid;
-  late String _originalPassword;
+  late String _originalSnapshot;
+
+  void _syncDirtyState() {
+    final dirty = _hasUnsavedChanges;
+    if (dirty != _lastDirtyState && mounted) {
+      setState(() => _lastDirtyState = dirty);
+    }
+  }
+
+  String _computeSnapshot() => [
+        _titleController.text,
+        _ssidController.text,
+        _passwordController.text,
+        _security,
+        _hidden.toString(),
+        _notesController.text,
+        _folderId ?? '',
+        _tags.join(','),
+        _customFields.map((f) => '${f.id}:${f.label}:${f.value}:${f.type.name}').join('|'),
+        _isFavorite.toString(),
+        _isPinned.toString(),
+      ].join('\u0000');
 
   @override
   void initState() {
     super.initState();
     final item = widget.initialItem;
-    _originalTitle = item?.title ?? '';
-    _originalSsid = item?.wifiSsid ?? '';
-    _originalPassword = item?.wifiPassword ?? '';
+    _itemId = item?.id ?? const Uuid().v4();
 
-    _titleController = TextEditingController(text: _originalTitle);
-    _ssidController = TextEditingController(text: _originalSsid);
-    _passwordController = TextEditingController(text: _originalPassword);
+    _titleController = TextEditingController(text: item?.title ?? '');
+    _ssidController = TextEditingController(text: item?.wifiSsid ?? '');
+    _passwordController = TextEditingController(text: item?.wifiPassword ?? '');
     _notesController = TextEditingController(text: item?.content ?? '');
     _tagInputController = TextEditingController();
 
@@ -72,6 +92,15 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
     _folderId = item?.folderId ?? widget.initialFolderId;
     _isFavorite = item?.isFavorite ?? false;
     _isPinned = item?.isPinned ?? false;
+    _originalSnapshot = _computeSnapshot();
+    for (final ctrl in [
+      _titleController,
+      _ssidController,
+      _passwordController,
+      _notesController,
+    ]) {
+      ctrl.addListener(_syncDirtyState);
+    }
   }
 
   @override
@@ -84,16 +113,21 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
     super.dispose();
   }
 
-  bool get _hasUnsavedChanges =>
-      _titleController.text != _originalTitle ||
-      _ssidController.text != _originalSsid ||
-      _passwordController.text != _originalPassword;
+  bool get _hasUnsavedChanges => _computeSnapshot() != _originalSnapshot;
 
-  VaultItem _buildDraft(VaultProvider vault) {
-    final base = widget.initialItem ?? vault.createNewWifi(folderId: _folderId);
+  VaultItem _buildDraft() {
     final title = _titleController.text.trim();
     final ssid = _ssidController.text.trim();
+    final base = widget.initialItem ??
+        VaultItem(
+          id: _itemId,
+          type: VaultItemType.wifi,
+          title: '',
+          wifiSecurity: 'WPA',
+          folderId: _folderId,
+        );
     return base.copyWith(
+      id: _itemId,
       title: title.isNotEmpty ? title : (ssid.isNotEmpty ? ssid : 'Wi-Fi Ağı'),
       wifiSsid: ssid,
       wifiPassword: _security == 'nopass' ? '' : _passwordController.text,
@@ -134,11 +168,9 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
     }
     setState(() => _isSaving = true);
     final vault = context.read<VaultProvider>();
-    final updated = _buildDraft(vault);
+    final updated = _buildDraft();
     await vault.saveItem(updated);
-    _originalTitle = _titleController.text;
-    _originalSsid = _ssidController.text;
-    _originalPassword = _passwordController.text;
+    _originalSnapshot = _computeSnapshot();
     if (mounted) {
       setState(() => _isSaving = false);
       Navigator.pop(context);
@@ -159,8 +191,7 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final theme = Theme.of(context);
-    final vault = context.read<VaultProvider>();
-    final draft = _buildDraft(vault);
+    final draft = _buildDraft();
     final canShowQr = draft.wifiSsid.trim().isNotEmpty;
 
     return PopScope(
@@ -170,17 +201,24 @@ class _WifiEditorScreenState extends State<WifiEditorScreen> {
         final discard = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: const Text('Kaydedilmemiş Değişiklikler'),
-            content: const Text('Değişiklikleri kaydetmeden çıkmak istiyor musunuz?'),
+            title: Text(
+              l10n.tr('Kaydedilmemiş Değişiklikler', 'Unsaved Changes'),
+            ),
+            content: Text(
+              l10n.tr(
+                'Değişiklikleri kaydetmeden çıkmak istiyor musunuz?',
+                'Discard unsaved changes and leave?',
+              ),
+            ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Kal'),
+                child: Text(l10n.tr('Düzenlemeye Devam Et', 'Keep Editing')),
               ),
               TextButton(
                 onPressed: () => Navigator.pop(ctx, true),
                 style: TextButton.styleFrom(foregroundColor: Colors.red),
-                child: const Text('Çık'),
+                child: Text(l10n.tr('Kaydetmeden Çık', 'Discard')),
               ),
             ],
           ),

@@ -751,6 +751,7 @@ void main() {
       (tester) async {
         final settings = SettingsProvider();
         await settings.load();
+        await settings.setShowWebsiteIcons(true);
         addTearDown(settings.dispose);
 
         final initialItem = VaultItem(
@@ -811,6 +812,7 @@ void main() {
         final vault = VaultProvider();
         final settings = SettingsProvider();
         await settings.load();
+        await settings.setShowWebsiteIcons(true);
         addTearDown(() {
           auth.dispose();
           vault.dispose();

@@ -251,19 +251,39 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
   late bool _autoDetectConsumed;
   bool _isSaving = false;
 
-  late String _originalTitle;
-  late String _originalSecret;
-  late String _originalSecretType;
-  late String? _originalFolderId;
+  late String _originalSnapshot;
+  bool _lastDirtyState = false;
 
   final List<String> _secretTypes = List<String>.from(SecretTypeDetector.allTypes);
+
+  String _computeSnapshot() {
+    final fieldsSig = _customFields
+        .map((f) => '${f.id}\u0001${f.label}\u0001${f.value}\u0001${f.type.name}\u0001${f.isHidden}')
+        .join('\u0002');
+    return [
+      _titleController.text,
+      _secretController.text,
+      _notesController.text,
+      widget.initialItem != null ? _secretType : '',
+      _folderId ?? '',
+      _tags.join('\u0001'),
+      fieldsSig,
+      _isFavorite ? '1' : '0',
+      _isPinned ? '1' : '0',
+    ].join('\u0000');
+  }
+
+  void _syncDirtyState() {
+    final dirty = _hasUnsavedChanges;
+    if (dirty != _lastDirtyState && mounted) {
+      setState(() => _lastDirtyState = dirty);
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     final item = widget.initialItem;
-    _originalTitle = item?.title ?? '';
-    _originalSecret = item?.password ?? '';
 
     bool initialObscured = true;
     try {
@@ -274,15 +294,14 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
     // Auto-detection runs at most once, only for brand-new secrets.
     _autoDetectConsumed = item != null;
 
-    _titleController = TextEditingController(text: _originalTitle);
+    _titleController = TextEditingController(text: item?.title ?? '');
     _secretController = MaskedSecretEditingController(
-      text: _originalSecret,
+      text: item?.password ?? '',
       obscured: _obscureSecret,
     );
     _notesController = TextEditingController(text: item?.content ?? '');
     _tagInputController = TextEditingController();
     _secretType = item?.secretType ?? _secretTypes.first;
-    _originalSecretType = _secretType;
     if (!_secretTypes.contains(_secretType)) {
       _secretTypes.add(_secretType);
     }
@@ -290,14 +309,21 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
     _customFields = List<CustomField>.from(item?.customFields ?? const []);
     _revisions = List<VaultItemRevision>.from(item?.revisions ?? const []);
     _folderId = item?.folderId ?? widget.initialFolderId;
-    _originalFolderId = _folderId;
 
     _isFavorite = item?.isFavorite ?? false;
     _isPinned = item?.isPinned ?? false;
+    _originalSnapshot = _computeSnapshot();
+
+    _titleController.addListener(_syncDirtyState);
+    _secretController.addListener(_syncDirtyState);
+    _notesController.addListener(_syncDirtyState);
   }
 
   @override
   void dispose() {
+    _titleController.removeListener(_syncDirtyState);
+    _secretController.removeListener(_syncDirtyState);
+    _notesController.removeListener(_syncDirtyState);
     _titleController.dispose();
     _secretController.dispose();
     _notesController.dispose();
@@ -305,11 +331,7 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
     super.dispose();
   }
 
-  bool get _hasUnsavedChanges =>
-      _titleController.text != _originalTitle ||
-      _secretController.text != _originalSecret ||
-      (widget.initialItem != null && _secretType != _originalSecretType) ||
-      _folderId != _originalFolderId;
+  bool get _hasUnsavedChanges => _computeSnapshot() != _originalSnapshot;
 
   void _toggleObscureSecret() {
     final next = !_obscureSecret;
@@ -366,10 +388,8 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
     );
 
     await vault.saveItem(updated);
-    _originalTitle = _titleController.text;
-    _originalSecret = _secretController.text;
-    _originalSecretType = _secretType;
-    _originalFolderId = _folderId;
+    _originalSnapshot = _computeSnapshot();
+    _lastDirtyState = false;
 
     if (mounted) {
       setState(() => _isSaving = false);
@@ -538,71 +558,90 @@ class _SecretEditorScreenState extends State<SecretEditorScreen> {
                     if (_obscureSecret)
                       CopySelectionTextIntent: DoNothingAction(),
                   },
-                  child: TextField(
-                    key: const Key('secret_value_field'),
-                    controller: _secretController,
-                    maxLines: 5,
-                    minLines: 1,
-                    obscureText: false,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    enableIMEPersonalizedLearning: false,
-                    keyboardType: TextInputType.multiline,
-                    contextMenuBuilder: (ctx, editableTextState) {
-                      final items = editableTextState.contextMenuButtonItems;
-                      // Strict allowlist when masked: strips copy, cut, share,
-                      // lookUp, searchWeb, and Android PROCESS_TEXT (custom)
-                      // actions so plaintext secrets cannot be exfiltrated.
-                      const allowedWhenMasked = <ContextMenuButtonType>{
-                        ContextMenuButtonType.paste,
-                        ContextMenuButtonType.selectAll,
-                        ContextMenuButtonType.delete,
-                      };
-                      final filtered = _obscureSecret
-                          ? items
-                              .where(
-                                (item) => allowedWhenMasked.contains(item.type),
-                              )
-                              .toList()
-                          : items;
-                      return AdaptiveTextSelectionToolbar.buttonItems(
-                        anchors: editableTextState.contextMenuAnchors,
-                        buttonItems: filtered,
-                      );
-                    },
-                    onChanged: _handleSecretValueChanged,
-                    style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-                    decoration: InputDecoration(
-                      labelText: l10n.tr('Gizli Değer', 'Secret Value'),
-                      alignLabelWithHint: true,
-                      suffixIcon: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            key: const Key('secret_visibility_toggle'),
-                            icon: Icon(
-                              _obscureSecret
-                                  ? Icons.visibility
-                                  : Icons.visibility_off,
+                  child: ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _secretController,
+                    builder: (ctx, secretVal, child) => Semantics(
+                      obscured: _obscureSecret,
+                      excludeSemantics: _obscureSecret,
+                      label: l10n.tr('Gizli Değer', 'Secret Value'),
+                      value: _obscureSecret
+                          ? MaskedSecretEditingController.maskPreservingNewlines(
+                              secretVal.text,
+                            )
+                          : null,
+                      child: child,
+                    ),
+                    child: TextField(
+                      key: const Key('secret_value_field'),
+                      controller: _secretController,
+                      maxLines: 5,
+                      minLines: 1,
+                      obscureText: false,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      enableIMEPersonalizedLearning: false,
+                      spellCheckConfiguration:
+                          const SpellCheckConfiguration.disabled(),
+                      keyboardType: _obscureSecret
+                          ? TextInputType.visiblePassword
+                          : TextInputType.multiline,
+                      textInputAction: TextInputAction.newline,
+                      contextMenuBuilder: (ctx, editableTextState) {
+                        final items = editableTextState.contextMenuButtonItems;
+                        // Strict allowlist when masked: strips copy, cut, share,
+                        // lookUp, searchWeb, and Android PROCESS_TEXT (custom)
+                        // actions so plaintext secrets cannot be exfiltrated.
+                        const allowedWhenMasked = <ContextMenuButtonType>{
+                          ContextMenuButtonType.paste,
+                          ContextMenuButtonType.selectAll,
+                          ContextMenuButtonType.delete,
+                        };
+                        final filtered = _obscureSecret
+                            ? items
+                                .where(
+                                  (item) => allowedWhenMasked.contains(item.type),
+                                )
+                                .toList()
+                            : items;
+                        return AdaptiveTextSelectionToolbar.buttonItems(
+                          anchors: editableTextState.contextMenuAnchors,
+                          buttonItems: filtered,
+                        );
+                      },
+                      onChanged: _handleSecretValueChanged,
+                      style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                      decoration: InputDecoration(
+                        labelText: l10n.tr('Gizli Değer', 'Secret Value'),
+                        alignLabelWithHint: true,
+                        suffixIcon: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              key: const Key('secret_visibility_toggle'),
+                              icon: Icon(
+                                _obscureSecret
+                                    ? Icons.visibility
+                                    : Icons.visibility_off,
+                              ),
+                              tooltip: _obscureSecret
+                                  ? l10n.tr('Göster', 'Show')
+                                  : l10n.tr('Gizle', 'Hide'),
+                              onPressed: _toggleObscureSecret,
                             ),
-                            tooltip: _obscureSecret
-                                ? l10n.tr('Göster', 'Show')
-                                : l10n.tr('Gizle', 'Hide'),
-                            onPressed: _toggleObscureSecret,
-                          ),
-                          IconButton(
-                            key: const Key('secret_secure_copy_btn'),
-                            icon: const Icon(Icons.copy),
-                            onPressed: () {
-                              if (_secretController.text.isNotEmpty) {
-                                _copySecret(
-                                  _secretController.text,
-                                  l10n.tr('Gizli anahtar', 'Secret'),
-                                );
-                              }
-                            },
-                          ),
-                        ],
+                            IconButton(
+                              key: const Key('secret_secure_copy_btn'),
+                              icon: const Icon(Icons.copy),
+                              onPressed: () {
+                                if (_secretController.text.isNotEmpty) {
+                                  _copySecret(
+                                    _secretController.text,
+                                    l10n.tr('Gizli anahtar', 'Secret'),
+                                  );
+                                }
+                              },
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),

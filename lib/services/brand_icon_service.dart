@@ -1,14 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart' as crypto_pkg;
 import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../constants.dart';
 import '../models/vault_item.dart';
+import 'crypto_service.dart';
 import 'totp_service.dart';
 
 /// Bitwarden-style website/brand icon resolver with privacy-hashed on-disk cache.
@@ -30,6 +34,12 @@ class BrandIconService {
   static const int _maxIconBytes = 512 * 1024;
 
   bool _powerSavingMode = false;
+  Uint8List? _cacheHmacKey;
+  final FlutterSecureStorage _secureStorage = const FlutterSecureStorage(
+    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+    mOptions: MacOsOptions(useDataProtectionKeyChain: false),
+    wOptions: WindowsOptions(useBackwardCompatibility: true),
+  );
   final Map<String, Uint8List> _memoryCache = <String, Uint8List>{};
   final Map<String, Future<Uint8List?>> _inFlight =
       <String, Future<Uint8List?>>{};
@@ -37,6 +47,9 @@ class BrandIconService {
 
   @visibleForTesting
   Directory? debugCacheDirOverride;
+
+  @visibleForTesting
+  Uint8List? debugHmacKeyOverride;
 
   @visibleForTesting
   http.Client? debugHttpClient;
@@ -59,9 +72,14 @@ class BrandIconService {
     _failedAt.clear();
   }
 
-  /// Clears both memory and on-disk icon cache.
+  /// Clears both memory and on-disk icon cache and rotates/removes the cache HMAC key.
   Future<void> clearAllCaches() async {
     clearMemoryCache();
+    CryptoService.wipe(_cacheHmacKey);
+    _cacheHmacKey = null;
+    try {
+      await _secureStorage.delete(key: AppConstants.keyIconCacheHmacKey);
+    } catch (_) {}
     try {
       final dir = await _getCacheDir(createIfMissing: false);
       if (dir != null && dir.existsSync()) {
@@ -75,10 +93,12 @@ class BrandIconService {
   @visibleForTesting
   void resetForTesting() {
     _powerSavingMode = false;
+    _cacheHmacKey = null;
     _memoryCache.clear();
     _inFlight.clear();
     _failedAt.clear();
     debugCacheDirOverride = null;
+    debugHmacKeyOverride = null;
     debugHttpClient = null;
     debugClock = _defaultUtcClock;
   }
@@ -94,11 +114,60 @@ class BrandIconService {
     return bytes;
   }
 
-  /// Privacy-hashed cache filename (`<sha256(domain)>.png`).
+  /// Legacy unsalted cache filename (`<sha256(domain)>.png`), retained for seamless migration.
   static String hashedCacheFileName(String domain) {
     final normalized = domain.trim().toLowerCase();
     final digest = crypto_pkg.sha256.convert(utf8.encode(normalized)).toString();
     return '$digest.png';
+  }
+
+  /// Device-keyed HMAC-SHA256 cache filename (`<hmac(key, multipad:icon:v1:<domain>)>.png`)
+  /// preventing offline dictionary/rainbow-table enumeration of cached vault domains.
+  static String keyedCacheFileName(String domain, List<int> hmacKey) {
+    final normalized = domain.trim().toLowerCase();
+    final digest = CryptoService.hmacSha256Hex(
+      hmacKey,
+      'multipad:icon:v1:$normalized',
+    );
+    return '$digest.png';
+  }
+
+  Future<Uint8List> _getOrCreateCacheHmacKey() async {
+    if (debugHmacKeyOverride != null && debugHmacKeyOverride!.length >= 16) {
+      return debugHmacKeyOverride!;
+    }
+    if (_cacheHmacKey != null && _cacheHmacKey!.length >= 32) {
+      return _cacheHmacKey!;
+    }
+    try {
+      final stored = await _secureStorage.read(key: AppConstants.keyIconCacheHmacKey);
+      if (stored != null && stored.isNotEmpty) {
+        final decoded = base64Decode(stored);
+        if (decoded.length >= 32) {
+          _cacheHmacKey = Uint8List.fromList(decoded);
+          return _cacheHmacKey!;
+        }
+      }
+    } catch (_) {}
+
+    final rng = Random.secure();
+    final newKey = Uint8List.fromList(List<int>.generate(32, (_) => rng.nextInt(256)));
+    _cacheHmacKey = newKey;
+    final encoded = base64Encode(newKey);
+    unawaited(_persistCacheHmacKey(encoded));
+    return newKey;
+  }
+
+  Future<void> _persistCacheHmacKey(String encoded) async {
+    try {
+      await _secureStorage.delete(key: AppConstants.keyIconCacheHmacKey);
+    } catch (_) {}
+    try {
+      await _secureStorage.write(
+        key: AppConstants.keyIconCacheHmacKey,
+        value: encoded,
+      );
+    } catch (_) {}
   }
 
   /// Extracts a canonical public domain suitable for fetching a brand icon from [item].
@@ -388,24 +457,46 @@ class BrandIconService {
     try {
       final dir = await _getCacheDir(createIfMissing: false);
       if (dir == null || !dir.existsSync()) return null;
-      final file = File(p.join(dir.path, hashedCacheFileName(domain)));
-      if (!file.existsSync()) return null;
 
-      final modified = file.lastModifiedSync().toUtc();
+      final hmacKey = await _getOrCreateCacheHmacKey();
+      final keyedFile = File(p.join(dir.path, keyedCacheFileName(domain, hmacKey)));
+      File? fileToRead = keyedFile.existsSync() ? keyedFile : null;
+      var migratedFromLegacy = false;
+
+      if (fileToRead == null) {
+        final legacyFile = File(p.join(dir.path, hashedCacheFileName(domain)));
+        if (legacyFile.existsSync()) {
+          fileToRead = legacyFile;
+          migratedFromLegacy = true;
+        }
+      }
+      if (fileToRead == null) return null;
+
+      final modified = fileToRead.lastModifiedSync().toUtc();
       final age = debugClock().difference(modified);
       if (age > cacheTtl) {
         try {
-          await file.delete();
+          await fileToRead.delete();
         } catch (_) {}
         return null;
       }
 
-      final bytes = await file.readAsBytes();
+      final bytes = await fileToRead.readAsBytes();
       if (!isValidIconImageBytes(bytes)) {
         try {
-          await file.delete();
+          await fileToRead.delete();
         } catch (_) {}
         return null;
+      }
+
+      if (migratedFromLegacy) {
+        try {
+          final targetPath = p.join(dir.path, keyedCacheFileName(domain, hmacKey));
+          final tmpFile = File('$targetPath.tmp');
+          tmpFile.writeAsBytesSync(bytes, flush: true);
+          tmpFile.renameSync(targetPath);
+          fileToRead.deleteSync();
+        } catch (_) {}
       }
       return bytes;
     } catch (_) {
@@ -417,7 +508,8 @@ class BrandIconService {
     try {
       final dir = await _getCacheDir(createIfMissing: true);
       if (dir == null) return;
-      final targetPath = p.join(dir.path, hashedCacheFileName(domain));
+      final hmacKey = await _getOrCreateCacheHmacKey();
+      final targetPath = p.join(dir.path, keyedCacheFileName(domain, hmacKey));
       final tmpFile = File('$targetPath.tmp');
       await tmpFile.writeAsBytes(bytes, flush: true);
       await tmpFile.rename(targetPath);

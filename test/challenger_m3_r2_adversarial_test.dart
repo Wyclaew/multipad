@@ -143,7 +143,7 @@ void main() {
         'https://www.paypal.com/login',
         'https://checkout.paypal.com/checkout',
         'https://auth.sub.paypal.com/v1',
-        'HTTP://PAYPAL.COM/LOGIN',
+        'HTTPS://PAYPAL.COM/LOGIN',
       ];
 
       for (final legitUrl in legitUrls) {
@@ -169,6 +169,19 @@ void main() {
         expect(matches.any((m) => m['id'] == 'trash-item'), isFalse);
         expect(matches.any((m) => m['id'] == 'note-item'), isFalse);
       }
+
+      // HTTPS -> HTTP downgrade must be strictly rejected for HTTPS credentials
+      final downgradeRes = await http.post(
+        Uri.parse('${bridge.baseUrl}/query'),
+        headers: {
+          'Authorization': 'Bearer adv-token-r2-2026',
+          'Origin': 'chrome-extension://legit-extension-id',
+        },
+        body: jsonEncode({'url': 'HTTP://PAYPAL.COM/LOGIN'}),
+      );
+      expect(downgradeRes.statusCode, HttpStatus.ok);
+      final downgradeJson = jsonDecode(downgradeRes.body) as Map<String, dynamic>;
+      expect(downgradeJson['matches'] as List<dynamic>, isEmpty);
     });
 
     test('DEFECT 1 RE-VERIFICATION: Malformed & adversarial URLs do not crash bridge or leak', () async {

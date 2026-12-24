@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 import '../l10n/app_localizations.dart';
 import '../models/vault_item.dart';
 import '../providers/settings_provider.dart';
+import '../screens/secret_editor_screen.dart';
 import '../services/clipboard_service.dart';
 
 class CustomFieldsEditor extends StatefulWidget {
@@ -185,15 +186,18 @@ class _CustomFieldDialog extends StatefulWidget {
 
 class _CustomFieldDialogState extends State<_CustomFieldDialog> {
   late final TextEditingController _labelController;
-  late final TextEditingController _valueController;
+  late final MaskedSecretEditingController _valueController;
   late bool _isHidden;
 
   @override
   void initState() {
     super.initState();
-    _labelController = TextEditingController(text: widget.existing?.label ?? '');
-    _valueController = TextEditingController(text: widget.existing?.value ?? '');
     _isHidden = widget.existing?.isHidden ?? false;
+    _labelController = TextEditingController(text: widget.existing?.label ?? '');
+    _valueController = MaskedSecretEditingController(
+      text: widget.existing?.value ?? '',
+      obscured: _isHidden,
+    );
   }
 
   @override
@@ -223,12 +227,60 @@ class _CustomFieldDialogState extends State<_CustomFieldDialog> {
               ),
             ),
             const SizedBox(height: 12),
-            TextField(
-              controller: _valueController,
-              maxLines: _isHidden ? 1 : 3,
-              obscureText: _isHidden,
-              decoration: InputDecoration(
-                labelText: l10n.tr('Değer', 'Value'),
+            Actions(
+              actions: <Type, Action<Intent>>{
+                if (_isHidden) CopySelectionTextIntent: DoNothingAction(),
+              },
+              child: ValueListenableBuilder<TextEditingValue>(
+                valueListenable: _valueController,
+                builder: (ctx, val, child) => Semantics(
+                  obscured: _isHidden,
+                  excludeSemantics: _isHidden,
+                  label: l10n.tr('Değer', 'Value'),
+                  value: _isHidden
+                      ? MaskedSecretEditingController.maskPreservingNewlines(
+                          val.text,
+                        )
+                      : null,
+                  child: child,
+                ),
+                child: TextField(
+                  key: const Key('custom_field_value_input'),
+                  controller: _valueController,
+                  maxLines: 3,
+                  minLines: 1,
+                  obscureText: false,
+                  autocorrect: !_isHidden,
+                  enableSuggestions: !_isHidden,
+                  enableIMEPersonalizedLearning: !_isHidden,
+                  spellCheckConfiguration: _isHidden
+                      ? const SpellCheckConfiguration.disabled()
+                      : null,
+                  keyboardType: _isHidden
+                      ? TextInputType.visiblePassword
+                      : TextInputType.multiline,
+                  textInputAction: TextInputAction.newline,
+                  contextMenuBuilder: (ctx, editableTextState) {
+                    final items = editableTextState.contextMenuButtonItems;
+                    const allowedWhenMasked = <ContextMenuButtonType>{
+                      ContextMenuButtonType.paste,
+                      ContextMenuButtonType.selectAll,
+                      ContextMenuButtonType.delete,
+                    };
+                    final filtered = _isHidden
+                        ? items
+                            .where((i) => allowedWhenMasked.contains(i.type))
+                            .toList()
+                        : items;
+                    return AdaptiveTextSelectionToolbar.buttonItems(
+                      anchors: editableTextState.contextMenuAnchors,
+                      buttonItems: filtered,
+                    );
+                  },
+                  decoration: InputDecoration(
+                    labelText: l10n.tr('Değer', 'Value'),
+                  ),
+                ),
               ),
             ),
             const SizedBox(height: 8),
@@ -236,7 +288,10 @@ class _CustomFieldDialogState extends State<_CustomFieldDialog> {
               contentPadding: EdgeInsets.zero,
               title: Text(l10n.tr('Değeri Maskele', 'Mask Value')),
               value: _isHidden,
-              onChanged: (v) => setState(() => _isHidden = v),
+              onChanged: (v) => setState(() {
+                _isHidden = v;
+                _valueController.obscured = v;
+              }),
             ),
           ],
         ),
@@ -261,7 +316,9 @@ class _CustomFieldDialogState extends State<_CustomFieldDialog> {
                 : widget.existing!.copyWith(
                     label: cleanLabel,
                     value: cleanValue,
-                    isHidden: _isHidden,
+                    isHidden: _isHidden == widget.existing!.isHidden
+                        ? null
+                        : _isHidden,
                   );
             Navigator.pop(context, result);
           },

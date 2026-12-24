@@ -454,6 +454,13 @@
     return false;
   }
 
+  function formatOtpCode(code) {
+    const clean = String(code || '').trim();
+    if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+    if (clean.length === 8) return `${clean.slice(0, 4)} ${clean.slice(4)}`;
+    return clean;
+  }
+
   function showTotpToast(totpCode) {
     if (!totpCode) return;
     const existing = document.getElementById('multipad-toast-host');
@@ -465,8 +472,7 @@
       'position: fixed; top: 20px; right: 20px; z-index: 2147483647; pointer-events: none;';
 
     const shadow = toastHost.attachShadow({ mode: 'closed' });
-    const formattedCode =
-      totpCode.length === 6 ? `${totpCode.slice(0, 3)} ${totpCode.slice(3)}` : totpCode;
+    const formattedCode = formatOtpCode(totpCode);
 
     shadow.innerHTML = `
       <style>
@@ -714,6 +720,7 @@
 
     const entry = { input, badgeHost, fieldSet };
     badgeHost.addEventListener('mousedown', (e) => {
+      if (!e || e.isTrusted !== true) return;
       e.preventDefault();
       e.stopPropagation();
       const wasOpenForInput = Boolean(overlayHost && activeTargetInput === input);
@@ -809,6 +816,7 @@
   }
 
   function handleInputKeydown(e) {
+    if (!e || e.isTrusted !== true) return;
     if (!overlayHost || matchedCredentials.length === 0) return;
 
     const items = overlayHost._credentialItems || [];
@@ -922,6 +930,7 @@
       item.appendChild(user);
 
       item.addEventListener('mousedown', (e) => {
+        if (!e || e.isTrusted !== true) return;
         e.preventDefault();
         applyAutofill(fieldSet, cred);
       });
@@ -1013,12 +1022,16 @@
     if (otpInput && otpInput !== primaryInput) attachFieldBadge(otpInput, fieldSet);
 
     const handleFocus = (input) => {
-      input.addEventListener('focus', () => {
+      input.addEventListener('focus', (e) => {
+        const triggeredByTrustedBadge = badgeMousedownFocusTarget === input;
+        if (!triggeredByTrustedBadge && (!e || e.isTrusted !== true)) {
+          return;
+        }
         if (blurTimer) {
           clearTimeout(blurTimer);
           blurTimer = null;
         }
-        if (badgeMousedownFocusTarget === input) {
+        if (triggeredByTrustedBadge) {
           badgeMousedownFocusHandled = true;
         }
         openOrRefreshSuggestions(input, fieldSet);
@@ -1071,7 +1084,10 @@
     };
 
     if (form) {
-      form.addEventListener('submit', captureSubmission);
+      form.addEventListener('submit', (e) => {
+        if (!e || e.isTrusted !== true) return;
+        captureSubmission();
+      });
     }
 
     const submitBtns = form
@@ -1082,12 +1098,14 @@
         )
       : [];
     for (const btn of submitBtns) {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', (e) => {
+        if (!e || e.isTrusted !== true) return;
         setTimeout(captureSubmission, 50);
       });
     }
 
     const handleKeyDown = (e) => {
+      if (!e || e.isTrusted !== true) return;
       if (e.key === 'Enter' || e.keyCode === 13) {
         // If suggestion dropdown is open, dropdown key handler controls Enter
         if (overlayHost && selectedDropdownIndex >= 0) {
@@ -1157,8 +1175,15 @@
           sendResponse({ success: false, error: 'No login fields found on page' });
         }
       } else if (msg.action === 'FILL_GENERATED_PASSWORD' && msg.password) {
-        const active = document.activeElement;
-        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
+        const active = getDeepActiveElement(document);
+        const isActivePassword =
+          active &&
+          active.tagName === 'INPUT' &&
+          String(active.type || '').toLowerCase() === 'password' &&
+          !active.disabled &&
+          !active.readOnly &&
+          isVisible(active);
+        if (isActivePassword) {
           injectFieldValue(active, msg.password);
           sendResponse({ success: true });
         } else {
@@ -1167,13 +1192,11 @@
             injectFieldValue(passwordInputs[0], msg.password);
             sendResponse({ success: true });
           } else {
-            const identityInputs = findIdentityInputs(document);
-            if (identityInputs.length > 0) {
-              injectFieldValue(identityInputs[0], msg.password);
-              sendResponse({ success: true });
-            } else {
-              sendResponse({ success: false, error: 'No suitable input field found to fill password' });
-            }
+            // Never write generated passwords into username/email/search fields
+            sendResponse({
+              success: false,
+              error: 'No password input field found on page',
+            });
           }
         }
       }

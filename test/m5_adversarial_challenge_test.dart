@@ -399,7 +399,7 @@ void main() {
         expect(CryptoService.sha256HexBytes(finalBytes), validSha256);
       });
 
-      test('Case C (Missing Expected Hash): Does not trust existing cached file; deletes and downloads afresh', () async {
+      test('Case C (Missing Expected Hash): Fails closed by default and rejects unverified download', () async {
         final existingPayload = Uint8List.fromList(utf8.encode('OLD_OR_UNKNOWN_FILE'));
         final downloadedPayload = Uint8List.fromList(utf8.encode('FRESH_DOWNLOAD_WITHOUT_HASH'));
 
@@ -414,18 +414,17 @@ void main() {
         await File(targetPath).writeAsBytes(existingPayload);
 
         final mockClient = _MockStreamClient(responsePayload: downloadedPayload);
-        final resultPath = await UpdateService.downloadAndInstall(
-          asset,
-          httpClient: mockClient,
-          tempDirProvider: () async => tempDir,
-          installImmediately: false,
+        await expectLater(
+          () => UpdateService.downloadAndInstall(
+            asset,
+            httpClient: mockClient,
+            tempDirProvider: () async => tempDir,
+            installImmediately: false,
+          ),
+          throwsException,
         );
-
-        // Because expectedSha256 is null, unverified cache must not be reused
-        expect(mockClient.requestCount, 1);
-        expect(resultPath, targetPath);
-        final diskBytes = await File(resultPath).readAsBytes();
-        expect(diskBytes, downloadedPayload);
+        // Unverified cache and unverified download must both be wiped from disk
+        expect(File(targetPath).existsSync(), isFalse);
       });
 
       test('Case D (In-Transit Tampering / Hash Mismatch): Deletes downloaded corrupt file and throws Exception', () async {
@@ -550,8 +549,9 @@ void main() {
         // 3. Check DMG mounting with quiet/nobrowse flags
         expect(content, contains('hdiutil attach "\$PKG" -mountpoint "\$MOUNT_DIR" -nobrowse -readonly -quiet'));
 
-        // 4. Check quarantine stripping
-        expect(content, contains('xattr -cr "\$SRC_APP" 2>/dev/null || true'));
+        // 4. Check quarantine-only stripping (never blanket xattr -cr)
+        expect(content, contains('xattr -dr com.apple.quarantine "\$SRC_APP" 2>/dev/null || true'));
+        expect(content, isNot(contains('xattr -cr')));
 
         // 5. Check staging with ditto
         expect(content, contains('ditto "\$SRC_APP" "\$STAGE_DIR"'));
@@ -692,7 +692,8 @@ void main() {
         expect(find.text('Yeni Sürüm Mevcut'), findsOneWidget);
         expect(find.text('v1.3.1'), findsOneWidget);
         expect(find.text('v1.4.0'), findsOneWidget);
-        expect(find.text('SHA-256 Doğrulandı'), findsOneWidget);
+        expect(find.text('SHA-256 Doğrulaması Hazır'), findsOneWidget);
+        expect(find.text('SHA-256 Doğrulandı'), findsNothing);
       });
     });
   });

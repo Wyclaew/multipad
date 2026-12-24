@@ -60,15 +60,11 @@ class MultiPadQuickTileService : TileService() {
             return
         }
 
-        // 2. Fallback: Launch Quick Search activity (user can search/unlock manually)
-        val intent = Intent(this, MainActivity::class.java).apply {
+        // 2. Fallback: Launch Quick Search via non-exported internal trampoline
+        val intent = Intent(this, InternalAutofillTrampolineActivity::class.java).apply {
             putExtra(MainActivity.EXTRA_MULTIPAD_ACTION, MainActivity.ACTION_QUICK_SEARCH)
             putExtra(MainActivity.EXTRA_QUICK_FILL_PENDING, false)
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP,
-            )
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

@@ -3,8 +3,8 @@
 import 'package:flutter/material.dart';
 
 class AppConstants {
-  static const String appVersion = '1.6.0';
-  static const int buildNumber = 7;
+  static const String appVersion = '1.6.1';
+  static const int buildNumber = 8;
 
   // Can be configured here or entered directly in the app's Setup / Settings screen.
   static const String defaultSupabaseUrl = '';
@@ -14,6 +14,7 @@ class AppConstants {
   static const String keySupabaseUrl = 'multipad_supabase_url';
   static const String keySupabaseAnonKey = 'multipad_supabase_anon_key';
   static const String keyMasterSalt = 'multipad_master_salt';
+  static const String keyLocalMasterKeyVerifier = 'multipad_local_mk_verifier_v1';
   static const String keyBiometricEnabled = 'multipad_biometric_enabled';
   static const String keyBiometricMasterKey = 'multipad_biometric_master_key';
   static const String keyCachedEmail = 'multipad_cached_email';
@@ -26,6 +27,8 @@ class AppConstants {
   // Security & Privacy preferences
   static const String keyTwoFactorRepromptDays = 'multipad_2fa_reprompt_days'; // 30, 60, 90 (default: 30)
   static const String keyTwoFactorLastVerifiedIso = 'multipad_2fa_last_verified_iso';
+  static const String keyMfaEnabledLocal = 'multipad_mfa_enabled_local_v1';
+  static const String keyMfaEnabledLocalSig = 'multipad_mfa_enabled_local_sig_v1';
   static const String keyAutoLockMinutes = 'multipad_auto_lock_minutes'; // 0 = off, 1, 5, 15
   static const String keyLockOnBackground = 'multipad_lock_on_background';
   static const String keyFlagSecureEnabled = 'multipad_flag_secure_enabled';
@@ -37,12 +40,16 @@ class AppConstants {
       'multipad_quick_pin_wrapped_mk';
   static const String keyQuickPinSalt = 'multipad_quick_pin_salt';
   static const String keyQuickPinFailedAttempts = 'multipad_quick_pin_fails';
+  static const String keyQuickPinDevicePepper = 'multipad_quick_pin_pepper_v1';
+  static const String keyQuickPinFailedAttemptsSig =
+      'multipad_quick_pin_fails_sig_v1';
 
   // Duress / Panic Vault
   static const String keyDuressEnabled = 'multipad_duress_enabled';
   static const String keyDuressSalt = 'multipad_duress_salt';
   static const String keyDuressVerifier = 'multipad_duress_verifier';
   static const String keyDuressEncryptedItems = 'multipad_duress_items';
+  static const String keyDuressEncryptedAttachments = 'multipad_duress_attachments_v1';
 
   // Brute-force lockout & Security Log
   static const String keyFailedAttempts = 'multipad_failed_attempts';
@@ -50,6 +57,9 @@ class AppConstants {
   static const String keyBiometricDisabledDueToFailures =
       'multipad_bio_temp_disabled';
   static const String keySecurityLogKey = 'multipad_security_log_key';
+  static const String keyLockoutIntegrityKey = 'multipad_lockout_integrity_key_v1';
+  static const String keyLockoutSignedState = 'multipad_lockout_signed_state_v1';
+  static const String keyIconCacheHmacKey = 'multipad_icon_cache_hmac_key_v1';
 
   // Appearance, Locale & Platform features
   static const String keyThemePreference =
@@ -88,10 +98,14 @@ class AppConstants {
   static const String keyPwGenIncludeNumber = 'multipad_pwgen_include_number';
 
   // Crypto parameters
-  static const int pbkdf2Iterations = 100000;
+  static const int pbkdf2Iterations = 100000; // Legacy v1 raw-base64 salts
+  static const int pbkdf2V2Iterations = 600000; // OWASP 2023+ PBKDF2-HMAC-SHA256
   static const int argon2MemoryKib = 19456; // 19 MiB (OWASP recommended)
   static const int argon2Iterations = 2;
   static const int argon2Parallelism = 1;
+  static const int quickPinArgon2MemoryKib = 32768; // 32 MiB
+  static const int quickPinArgon2Iterations = 2;
+  static const int quickPinArgon2Parallelism = 1;
   static const int keyLength = 32; // 256-bit key for AES-GCM
 }
 

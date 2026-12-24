@@ -46,7 +46,7 @@ class SettingsProvider extends ChangeNotifier {
   bool _powerSavingMode = false;
   double _sidebarWidth = defaultSidebarWidth;
   bool _sidebarCollapsed = false;
-  bool _showWebsiteIcons = true;
+  bool _showWebsiteIcons = false;
   bool _secretValueObscured = true;
 
   // Persisted Password Generator settings
@@ -167,7 +167,7 @@ class SettingsProvider extends ChangeNotifier {
     _sidebarCollapsed =
         prefs.getBool(AppConstants.keySidebarCollapsed) ?? false;
     _showWebsiteIcons =
-        prefs.getBool(AppConstants.keyShowWebsiteIcons) ?? true;
+        prefs.getBool(AppConstants.keyShowWebsiteIcons) ?? false;
     _secretValueObscured =
         prefs.getBool(AppConstants.keySecretValueObscured) ?? true;
 

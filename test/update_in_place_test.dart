@@ -189,7 +189,8 @@ void main() {
       expect(scriptContent, contains('PID="12345"'));
       expect(scriptContent, contains('TARGET="/Applications/MultiPad.app"'));
       expect(scriptContent, contains('hdiutil attach'));
-      expect(scriptContent, contains('xattr -cr'));
+      expect(scriptContent, contains('com.apple.quarantine'));
+      expect(scriptContent, isNot(contains('xattr -cr')));
       expect(scriptContent, contains('ditto'));
       expect(scriptContent, contains(r'open -a "$TARGET"'));
     });
@@ -275,8 +276,9 @@ void main() {
       expect(find.text('v1.3.1'), findsOneWidget);
       expect(find.text('v1.4.0'), findsOneWidget);
 
-      // Check SHA-256 badge
-      expect(find.text('SHA-256 Doğrulandı'), findsOneWidget);
+      // Check SHA-256 badge (pre-download must not prematurely claim verified)
+      expect(find.text('SHA-256 Doğrulaması Hazır'), findsOneWidget);
+      expect(find.text('SHA-256 Doğrulandı'), findsNothing);
       expect(find.textContaining('15.0 MB'), findsOneWidget);
 
       // Check release notes

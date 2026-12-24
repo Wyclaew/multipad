@@ -570,17 +570,28 @@ class ImportService {
     final doc = XmlDocument.parse(rawXml);
     final folders = <VaultFolder>[];
     final items = <VaultItem>[];
+    final recycleBinUuid = doc.rootElement
+            .getElement('Meta')
+            ?.getElement('RecycleBinUUID')
+            ?.innerText
+            .trim() ??
+        '';
 
     void walkGroup(XmlElement groupEl, String? parentFolderId) {
+      final groupUuid = groupEl.getElement('UUID')?.innerText.trim() ?? '';
       final groupName = groupEl
               .getElement('Name')
               ?.innerText
               .trim() ??
           '';
+      // Skip KeePass Recycle Bin group and ALL deleted entries/subgroups inside it
+      if (groupName.toLowerCase() == 'recycle bin' ||
+          (recycleBinUuid.isNotEmpty && groupUuid == recycleBinUuid)) {
+        return;
+      }
+
       String? currentFolderId = parentFolderId;
-      if (groupName.isNotEmpty &&
-          groupName.toLowerCase() != 'root' &&
-          groupName.toLowerCase() != 'recycle bin') {
+      if (groupName.isNotEmpty && groupName.toLowerCase() != 'root') {
         final folder = VaultFolder(
           id: _uuid.v4(),
           name: groupName,

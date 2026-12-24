@@ -40,25 +40,44 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
 
   late bool _isFavorite;
   late bool _isPinned;
-  bool _obscureNumber = false;
+  bool _obscureNumber = true;
   bool _obscureCvv = true;
   bool _obscurePin = true;
   bool _isSaving = false;
+  bool _lastDirtyState = false;
 
-  late String _originalTitle;
-  late String _originalNumber;
-  late String? _originalFolderId;
+  late String _originalSnapshot;
+
+  void _syncDirtyState() {
+    final dirty = _hasUnsavedChanges;
+    if (dirty != _lastDirtyState && mounted) {
+      setState(() => _lastDirtyState = dirty);
+    }
+  }
+
+  String _computeSnapshot() => [
+        _titleController.text,
+        _holderController.text,
+        _numberController.text,
+        _expiryController.text,
+        _cvvController.text,
+        _pinController.text,
+        _notesController.text,
+        _folderId ?? '',
+        _tags.join(','),
+        _customFields.map((f) => '${f.id}:${f.label}:${f.value}:${f.type.name}').join('|'),
+        _isFavorite.toString(),
+        _isPinned.toString(),
+      ].join('\u0000');
 
   @override
   void initState() {
     super.initState();
     final item = widget.initialItem;
-    _originalTitle = item?.title ?? '';
-    _originalNumber = item?.cardNumber ?? '';
 
-    _titleController = TextEditingController(text: _originalTitle);
+    _titleController = TextEditingController(text: item?.title ?? '');
     _holderController = TextEditingController(text: item?.cardHolder ?? '');
-    _numberController = TextEditingController(text: _originalNumber);
+    _numberController = TextEditingController(text: item?.cardNumber ?? '');
     _expiryController = TextEditingController(text: item?.cardExpiry ?? '');
     _cvvController = TextEditingController(text: item?.cardCvv ?? '');
     _pinController = TextEditingController(text: item?.cardPin ?? '');
@@ -68,10 +87,21 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
     _customFields = List<CustomField>.from(item?.customFields ?? const []);
     _revisions = List<VaultItemRevision>.from(item?.revisions ?? const []);
     _folderId = item?.folderId ?? widget.initialFolderId;
-    _originalFolderId = _folderId;
 
     _isFavorite = item?.isFavorite ?? false;
     _isPinned = item?.isPinned ?? false;
+    _originalSnapshot = _computeSnapshot();
+    for (final ctrl in [
+      _titleController,
+      _holderController,
+      _numberController,
+      _expiryController,
+      _cvvController,
+      _pinController,
+      _notesController,
+    ]) {
+      ctrl.addListener(_syncDirtyState);
+    }
   }
 
   @override
@@ -87,10 +117,7 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
     super.dispose();
   }
 
-  bool get _hasUnsavedChanges =>
-      _titleController.text != _originalTitle ||
-      _numberController.text != _originalNumber ||
-      _folderId != _originalFolderId;
+  bool get _hasUnsavedChanges => _computeSnapshot() != _originalSnapshot;
 
   Future<void> _copyField(String value, String label) async {
     final timeout = context.read<SettingsProvider>().clipboardTimeoutSeconds;
@@ -128,9 +155,7 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
     );
 
     await vault.saveItem(updated);
-    _originalTitle = _titleController.text;
-    _originalNumber = _numberController.text;
-    _originalFolderId = _folderId;
+    _originalSnapshot = _computeSnapshot();
 
     if (mounted) {
       setState(() => _isSaving = false);
@@ -152,22 +177,26 @@ class _CardEditorScreenState extends State<CardEditorScreen> {
 
   Future<bool> _confirmDiscard() async {
     if (!_hasUnsavedChanges) return true;
+    final l10n = context.l10n;
     final res = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Kaydedilmemiş Değişiklikler'),
-        content: const Text(
-          'Kart bilgileriniz kaydedilmedi. Çıkmak istediğinize emin misiniz?',
+        title: Text(l10n.tr('Kaydedilmemiş Değişiklikler', 'Unsaved Changes')),
+        content: Text(
+          l10n.tr(
+            'Kart bilgileriniz kaydedilmedi. Çıkmak istediğinize emin misiniz?',
+            'Your card changes are unsaved. Discard and leave?',
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Düzenlemeye Devam Et'),
+            child: Text(l10n.tr('Düzenlemeye Devam Et', 'Keep Editing')),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Kaydetmeden Çık'),
+            child: Text(l10n.tr('Kaydetmeden Çık', 'Discard')),
           ),
         ],
       ),

@@ -303,7 +303,61 @@ class _VaultItemCardState extends State<VaultItemCard> {
     } else if (item.type == VaultItemType.wifi) {
       subtitle = 'SSID: ${item.wifiSsid} (${item.wifiSecurity})';
     } else if (item.type == VaultItemType.identity) {
-      subtitle = item.fullName.isNotEmpty ? item.fullName : item.idNumber;
+      if (item.fullName.isNotEmpty) {
+        subtitle = item.fullName;
+      } else {
+        final cleanId = item.idNumber.replaceAll(RegExp(r'\s+'), '');
+        if (cleanId.length >= 4) {
+          subtitle = '•••• ${cleanId.substring(cleanId.length - 4)}';
+        } else if (cleanId.isNotEmpty) {
+          subtitle = '••••';
+        } else {
+          subtitle = context.l10n.tr('Kimlik Kaydı', 'Identity');
+        }
+      }
+    } else if (item.type == VaultItemType.bankAccount) {
+      final cleanIban = item.bankIban.replaceAll(RegExp(r'\s+'), '');
+      final maskedIban = cleanIban.length >= 4
+          ? '•••• ${cleanIban.substring(cleanIban.length - 4)}'
+          : '';
+      if (item.bankName.isNotEmpty && maskedIban.isNotEmpty) {
+        subtitle = '${item.bankName} • $maskedIban';
+      } else if (item.bankName.isNotEmpty) {
+        subtitle = item.bankName;
+      } else if (maskedIban.isNotEmpty) {
+        subtitle = maskedIban;
+      } else {
+        subtitle = context.l10n.tr('Banka Hesabı', 'Bank Account');
+      }
+    } else if (item.type == VaultItemType.server) {
+      subtitle = item.serverHost.isNotEmpty
+          ? (item.serverPort.isNotEmpty
+              ? '${item.serverHost}:${item.serverPort}'
+              : item.serverHost)
+          : context.l10n.tr('Sunucu (SSH)', 'Server (SSH)');
+    } else if (item.type == VaultItemType.database) {
+      final parts = <String>[
+        if (item.databaseType.isNotEmpty) item.databaseType,
+        if (item.databaseHost.isNotEmpty) item.databaseHost,
+        if (item.databaseName.isNotEmpty) item.databaseName,
+      ];
+      subtitle = parts.isNotEmpty
+          ? parts.join(' • ')
+          : context.l10n.tr('Veritabanı', 'Database');
+    } else if (item.type == VaultItemType.cryptoWallet) {
+      final addr = item.cryptoWalletAddress.trim();
+      final shortAddr = addr.length > 12
+          ? '${addr.substring(0, 6)}…${addr.substring(addr.length - 4)}'
+          : addr;
+      if (item.cryptoNetwork.isNotEmpty && shortAddr.isNotEmpty) {
+        subtitle = '${item.cryptoNetwork} • $shortAddr';
+      } else if (item.cryptoNetwork.isNotEmpty) {
+        subtitle = item.cryptoNetwork;
+      } else if (shortAddr.isNotEmpty) {
+        subtitle = shortAddr;
+      } else {
+        subtitle = context.l10n.tr('Kripto Cüzdan', 'Crypto Wallet');
+      }
     } else if (item.type == VaultItemType.license) {
       subtitle = item.productName.isNotEmpty ? item.productName : item.licensedTo;
     } else {

@@ -12,6 +12,7 @@ import '../providers/vault_provider.dart';
 import '../services/audit_service.dart';
 import '../services/clipboard_service.dart';
 import '../services/hibp_service.dart';
+import '../widgets/credential_detail_pane.dart';
 import 'card_editor_screen.dart';
 import 'credential_editor_screen.dart';
 import 'identity_editor_screen.dart';
@@ -270,9 +271,9 @@ class _AuditScreenState extends State<AuditScreen> {
                               style: const TextStyle(fontSize: 11),
                             ),
                             onPressed: () async {
-                              final raw = current.website.trim();
-                              final uri = Uri.tryParse(
-                                raw.contains('://') ? raw : 'https://$raw',
+                              final uri =
+                                  CredentialDetailPane.parseSafeExternalUri(
+                                current.website,
                               );
                               if (uri != null) {
                                 await launchUrl(

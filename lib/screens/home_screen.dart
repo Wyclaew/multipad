@@ -118,7 +118,10 @@ class _HomeScreenState extends State<HomeScreen> {
       case VaultItemType.server:
       case VaultItemType.database:
       case VaultItemType.cryptoWallet:
-        screen = CredentialEditorScreen(initialFolderId: folderId);
+        screen = CredentialEditorScreen(
+          initialFolderId: folderId,
+          initialType: type,
+        );
         break;
       case VaultItemType.card:
         screen = CardEditorScreen(initialFolderId: folderId);
@@ -580,14 +583,23 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     }
 
-    List<Widget> buildFolderNodes(String? parentId, int depth) {
+    List<Widget> buildFolderNodes(
+      String? parentId,
+      int depth, {
+      Set<String>? visited,
+    }) {
+      const int maxFolderDepth = 32;
+      if (depth >= maxFolderDepth) return const [];
+      final seen = visited ?? <String>{};
+
       final children = vault.folders
-          .where((f) => f.parentId == parentId)
+          .where((f) => f.parentId == parentId && !seen.contains(f.id))
           .toList()
         ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 
       final widgets = <Widget>[];
-      for (final folder in children) {
+      void appendFolder(VaultFolder folder, int nodeDepth) {
+        if (!seen.add(folder.id)) return;
         final selected = vault.selectedFolderId == folder.id;
         final descendants = vault.getDescendantFolderIds(folder.id);
         final count = items
@@ -602,7 +614,7 @@ class _HomeScreenState extends State<HomeScreen> {
               alpha: 0.45,
             ),
             contentPadding: EdgeInsets.only(
-              left: 16.0 + depth * 16.0,
+              left: 16.0 + nodeDepth * 16.0,
               right: 8,
             ),
             leading: Icon(
@@ -656,7 +668,25 @@ class _HomeScreenState extends State<HomeScreen> {
             onTap: () => selectFolder(folder.id),
           ),
         );
-        widgets.addAll(buildFolderNodes(folder.id, depth + 1));
+        widgets.addAll(
+          buildFolderNodes(folder.id, nodeDepth + 1, visited: seen),
+        );
+      }
+
+      for (final folder in children) {
+        appendFolder(folder, depth);
+      }
+
+      // Guard against orphaned or cyclic folder graphs: render any unvisited
+      // folders at root level so they remain accessible and never cause recursion.
+      if (parentId == null) {
+        final remaining = vault.folders
+            .where((f) => !seen.contains(f.id))
+            .toList()
+          ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+        for (final orphan in remaining) {
+          appendFolder(orphan, 0);
+        }
       }
       return widgets;
     }

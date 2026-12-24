@@ -198,12 +198,12 @@ void main() {
       await settings.load();
 
       expect(settings.powerSavingMode, isFalse);
-      expect(settings.showWebsiteIcons, isTrue);
+      expect(settings.showWebsiteIcons, isFalse);
       expect(settings.sidebarWidth, SettingsProvider.defaultSidebarWidth);
       expect(settings.sidebarCollapsed, isFalse);
 
       await settings.setPowerSavingMode(true);
-      await settings.setShowWebsiteIcons(false);
+      await settings.setShowWebsiteIcons(true);
       await settings.setSidebarWidth(420); // clamps to 360
       expect(settings.sidebarWidth, SettingsProvider.maxSidebarWidth);
       await settings.setSidebarWidth(100); // clamps to 180
@@ -214,7 +214,7 @@ void main() {
       final reloaded = SettingsProvider();
       await reloaded.load();
       expect(reloaded.powerSavingMode, isTrue);
-      expect(reloaded.showWebsiteIcons, isFalse);
+      expect(reloaded.showWebsiteIcons, isTrue);
       expect(reloaded.sidebarWidth, 300.0);
       expect(reloaded.sidebarCollapsed, isTrue);
     });
@@ -691,11 +691,12 @@ void main() {
       expect(requestedUrls[0], contains('icons.bitwarden.net'));
       expect(requestedUrls[1], contains('google.com/s2/favicons'));
 
-      // Privacy check: filename is sha256(domain).png and never contains plaintext domain
+      // Privacy check: filename uses device-keyed HMAC-SHA256 (<64hex>.png), never unsalted sha256 or plaintext domain
       final cachedFiles = tmpDir.listSync().whereType<File>().toList();
       expect(cachedFiles.length, 1);
       final fileName = cachedFiles.single.uri.pathSegments.last;
-      expect(fileName, BrandIconService.hashedCacheFileName('instagram.com'));
+      expect(fileName, matches(RegExp(r'^[a-f0-9]{64}\.png$')));
+      expect(fileName, isNot(BrandIconService.hashedCacheFileName('instagram.com')));
       expect(fileName.contains('instagram'), isFalse);
 
       // Clear memory cache -> allowNetwork=false still hits disk cache without HTTP calls
@@ -732,6 +733,8 @@ void main() {
 
       final settings = SettingsProvider();
       await settings.load();
+      expect(settings.showWebsiteIcons, isFalse);
+      await settings.setShowWebsiteIcons(true);
 
       final item = VaultItem(
         id: 'ig-1',

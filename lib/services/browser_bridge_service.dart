@@ -26,8 +26,11 @@ class BrowserBridgeService with ChangeNotifier {
   static BrowserBridgeService? instance;
 
   final bool Function() isUnlocked;
+  final bool Function()? isDuressMode;
   final List<VaultItem> Function() getItems;
   final Future<void> Function(VaultItem item)? onSaveItem;
+  final Future<bool> Function(VaultItem existing, String newPassword)?
+      onConfirmCredentialUpdate;
   final void Function(Map<String, dynamic> data)? onCredentialCaptured;
   final Future<bool> Function(String code)? onPairingApproval;
   final FlutterSecureStorage _secureStorage;
@@ -37,6 +40,8 @@ class BrowserBridgeService with ChangeNotifier {
   StreamSubscription<HttpRequest>? _subscription;
   String _pairingToken;
   String _pairingCode;
+  String _duressPairingToken;
+  String _duressPairingCode;
   bool _hasExplicitInitialToken;
   bool _tokenLoadedFromStorage = false;
   bool _storageAvailable = true;
@@ -49,11 +54,19 @@ class BrowserBridgeService with ChangeNotifier {
   DateTime? _lastPairedAt;
   DateTime? _autoPairExpiresAt;
   bool _autoPairConsumed = false;
+  int _pairFailedAttempts = 0;
+  int _pairLockoutStreak = 0;
+  DateTime? _pairLockoutUntil;
+  Future<void> _pairGate = Future.value();
+
+  static const int maxPairFailedAttempts = 5;
 
   BrowserBridgeService({
     required this.isUnlocked,
+    this.isDuressMode,
     required this.getItems,
     this.onSaveItem,
+    this.onConfirmCredentialUpdate,
     this.onCredentialCaptured,
     this.onPairingApproval,
     String? initialToken,
@@ -69,6 +82,8 @@ class BrowserBridgeService with ChangeNotifier {
         _xpiPathProvider = xpiPathProvider,
         _pairingToken = initialToken ?? const Uuid().v4(),
         _pairingCode = initialPairingCode ?? _generatePairingCode(),
+        _duressPairingToken = const Uuid().v4(),
+        _duressPairingCode = _generatePairingCode(),
         _hasExplicitInitialToken = initialToken != null {
     instance ??= this;
   }
@@ -78,12 +93,13 @@ class BrowserBridgeService with ChangeNotifier {
     return (100000 + rng.nextInt(900000)).toString();
   }
 
+  bool get _inDuressMode => isDuressMode?.call() ?? false;
   bool get isRunning => _server != null;
   bool get isPortBound => _server != null;
   int get port => _server?.port ?? 0;
   int get boundPort => _server?.port ?? 0;
-  String get pairingToken => _pairingToken;
-  String get pairingCode => _pairingCode;
+  String get pairingToken => _inDuressMode ? _duressPairingToken : _pairingToken;
+  String get pairingCode => _inDuressMode ? _duressPairingCode : _pairingCode;
   String get baseUrl => 'http://127.0.0.1:$port';
   String? get lastError => _lastError;
   int get pairedExtensionCount => _pairedOrigins.length + _pairedAnonymousCount;
@@ -181,14 +197,32 @@ class BrowserBridgeService with ChangeNotifier {
     notifyListeners();
   }
 
+  /// Invalidates any ephemeral duress-session pairing token and PIN.
+  void resetDuressSession() {
+    _duressPairingToken = const Uuid().v4();
+    _duressPairingCode = _generatePairingCode();
+    notifyListeners();
+  }
+
   /// Generates a fresh pairing token and code and returns the token.
+  /// While in duress mode, only rotates the ephemeral in-memory duress token/PIN
+  /// so the real vault's persisted extension pairing token is never mutated or leaked.
   String rotatePairingToken() {
+    if (_inDuressMode) {
+      _duressPairingToken = const Uuid().v4();
+      _duressPairingCode = _generatePairingCode();
+      notifyListeners();
+      return _duressPairingToken;
+    }
     _pairingToken = const Uuid().v4();
     _pairingCode = _generatePairingCode();
     _hasExplicitInitialToken = false;
     _tokenLoadedFromStorage = true;
     _autoPairExpiresAt = null;
     _autoPairConsumed = false;
+    _pairFailedAttempts = 0;
+    _pairLockoutStreak = 0;
+    _pairLockoutUntil = null;
     _pairedOrigins.clear();
     _pairedAnonymousCount = 0;
     _persistTokenAsync(_pairingToken);
@@ -198,6 +232,11 @@ class BrowserBridgeService with ChangeNotifier {
 
   /// Generates a fresh pairing verification code and returns it.
   String rotatePairingCode() {
+    if (_inDuressMode) {
+      _duressPairingCode = _generatePairingCode();
+      notifyListeners();
+      return _duressPairingCode;
+    }
     _pairingCode = _generatePairingCode();
     notifyListeners();
     return _pairingCode;
@@ -266,7 +305,7 @@ class BrowserBridgeService with ChangeNotifier {
     // Brazil (.br)
     'com.br', 'net.br', 'org.br', 'gov.br', 'edu.br', 'mil.br', 'art.br',
     // Turkey (.tr)
-    'com.tr', 'net.tr', 'org.tr', 'edu.tr', 'gov.tr', 'bel.tr', 'gen.tr', 'biz.tr', 'info.tr', 'av.tr', 'dr.tr', 'pol.tr',
+    'com.tr', 'net.tr', 'org.tr', 'edu.tr', 'gov.tr', 'bel.tr', 'gen.tr', 'biz.tr', 'info.tr', 'av.tr', 'dr.tr', 'pol.tr', 'k12.tr', 'tsk.tr', 'mil.tr', 'kep.tr', 'name.tr', 'web.tr', 'tel.tr', 'tv.tr', 'bbs.tr', 'nom.tr',
     // India (.in)
     'co.in', 'net.in', 'org.in', 'gen.in', 'firm.in', 'ind.in', 'ac.in', 'edu.in', 'res.in', 'gov.in', 'mil.in',
     // South Africa (.za)
@@ -278,37 +317,111 @@ class BrowserBridgeService with ChangeNotifier {
     // Europe & Russia
     'com.es', 'nom.es', 'org.es', 'gob.es', 'edu.es',
     'com.pt', 'org.pt', 'gov.pt', 'edu.pt',
-    'com.pl', 'net.pl', 'org.pl',
+    'com.pl', 'net.pl', 'org.pl', 'gov.pl', 'edu.pl',
     'com.ru', 'net.ru', 'org.ru', 'pp.ru',
+    'com.ua', 'net.ua', 'org.ua', 'gov.ua', 'edu.ua', 'in.ua', 'kiev.ua', 'kyiv.ua',
+    'com.gr', 'net.gr', 'org.gr', 'edu.gr', 'gov.gr',
+    'com.ro', 'org.ro', 'tm.ro', 'nt.ro', 'nom.ro', 'info.ro', 'rec.ro', 'arts.ro', 'firm.ro', 'store.ro', 'www.ro',
+    'com.hr', 'from.hr', 'iz.hr', 'name.hr',
+    'com.cy', 'net.cy', 'org.cy', 'gov.cy', 'ac.cy',
+    'com.mt', 'org.mt', 'net.mt', 'edu.mt',
+    'or.at', 'co.at', 'gv.at', 'ac.at',
+    'asso.fr', 'nom.fr', 'prd.fr', 'tm.fr', 'gouv.fr',
+    'edu.it', 'gov.it',
+    'co.je', 'co.gg', 'co.im', 'org.im',
+    'eu.org', 'uk.com', 'us.com', 'de.com', 'gb.net', 'uk.net',
     // Israel (.il)
     'co.il', 'org.il', 'net.il', 'ac.il', 'gov.il', 'muni.il', 'idf.il',
-    // South Korea (.kr)
+    // Middle East & Africa
+    'co.ae', 'net.ae', 'org.ae', 'gov.ae', 'ac.ae', 'sch.ae',
+    'com.sa', 'net.sa', 'org.sa', 'gov.sa', 'edu.sa', 'med.sa',
+    'com.eg', 'edu.eg', 'eun.eg', 'gov.eg', 'mil.eg', 'name.eg', 'net.eg', 'org.eg', 'sci.eg',
+    'co.ma', 'net.ma', 'gov.ma', 'org.ma', 'ac.ma',
+    'com.tn', 'net.tn', 'org.tn', 'gov.tn', 'ind.tn',
+    'com.lb', 'net.lb', 'org.lb', 'gov.lb', 'edu.lb',
+    'com.jo', 'net.jo', 'org.jo', 'gov.jo', 'edu.jo',
+    'com.kw', 'net.kw', 'org.kw', 'gov.kw', 'edu.kw',
+    'com.qa', 'net.qa', 'org.qa', 'gov.qa', 'edu.qa',
+    'com.bh', 'net.bh', 'org.bh', 'gov.bh', 'edu.bh',
+    'com.om', 'co.om', 'net.om', 'org.om', 'gov.om', 'edu.om',
+    'com.ng', 'org.ng', 'gov.ng', 'edu.ng', 'net.ng',
+    'co.ke', 'or.ke', 'ne.ke', 'go.ke', 'ac.ke', 'sc.ke',
+    'co.tz', 'or.tz', 'go.tz', 'ac.tz',
+    'co.ug', 'or.ug', 'go.ug', 'ac.ug',
+    'co.zw', 'org.zw', 'gov.zw', 'ac.zw',
+    // Asia-Pacific
     'co.kr', 'ne.kr', 'or.kr', 're.kr', 'pe.kr', 'go.kr', 'mil.kr', 'ac.kr',
-    // Singapore (.sg)
     'com.sg', 'net.sg', 'org.sg', 'gov.sg', 'edu.sg', 'per.sg',
-    // Hong Kong (.hk)
     'com.hk', 'net.hk', 'org.hk', 'gov.hk', 'edu.hk', 'idv.hk',
-    // Taiwan (.tw)
     'com.tw', 'org.tw', 'net.tw', 'gov.tw', 'edu.tw', 'idv.tw',
-    // Malaysia (.my)
     'com.my', 'net.my', 'org.my', 'gov.my', 'edu.my', 'mil.my',
-    // Mexico (.mx)
-    'com.mx', 'net.mx', 'org.mx', 'edu.mx', 'gob.mx',
-    // Argentina (.ar)
-    'com.ar', 'net.ar', 'org.ar', 'gob.ar', 'edu.ar',
-    // Colombia (.co)
-    'com.co', 'net.co', 'nom.co', 'org.co', 'gov.co', 'edu.co',
-    // Philippines (.ph)
+    'co.id', 'or.id', 'ac.id', 'go.id', 'web.id', 'my.id', 'biz.id', 'sch.id',
+    'com.vn', 'net.vn', 'org.vn', 'gov.vn', 'edu.vn', 'biz.vn', 'info.vn',
+    'co.th', 'or.th', 'ac.th', 'go.th', 'in.th', 'mi.th', 'net.th',
     'com.ph', 'net.ph', 'org.ph', 'gov.ph', 'edu.ph',
-    // China (.cn)
     'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+    'com.pk', 'net.pk', 'org.pk', 'gov.pk', 'edu.pk',
+    'com.bd', 'net.bd', 'org.bd', 'gov.bd', 'edu.bd', 'ac.bd',
+    // Latin America
+    'com.mx', 'net.mx', 'org.mx', 'edu.mx', 'gob.mx',
+    'com.ar', 'net.ar', 'org.ar', 'gob.ar', 'edu.ar',
+    'com.co', 'net.co', 'nom.co', 'org.co', 'gov.co', 'edu.co',
+    'com.pe', 'net.pe', 'org.pe', 'gob.pe', 'edu.pe',
+    'com.ve', 'net.ve', 'org.ve', 'gob.ve', 'edu.ve',
+    'com.ec', 'net.ec', 'org.ec', 'gob.ec', 'edu.ec',
+    'com.uy', 'net.uy', 'org.uy', 'gub.uy', 'edu.uy',
+    'com.py', 'net.py', 'org.py', 'gov.py', 'edu.py',
+    'com.bo', 'net.bo', 'org.bo', 'gob.bo', 'edu.bo',
+    'com.do', 'net.do', 'org.do', 'gob.do', 'edu.do',
+    'com.gt', 'net.gt', 'org.gt', 'gob.gt', 'edu.gt',
+    'com.pa', 'net.pa', 'org.pa', 'gob.pa', 'edu.pa',
+    'co.cr', 'or.cr', 'go.cr', 'ac.cr', 'ed.cr',
     // Shared Developer & Multi-Tenant Platforms (PSL Private Domains)
-    'github.io', 'gitlab.io', 'pages.dev', 'workers.dev', 'vercel.app', 'now.sh',
-    'netlify.app', 'web.app', 'firebaseapp.com', 'herokuapp.com', 'azurewebsites.net',
-    'azurestaticapps.net', 'cloudfront.net', 's3.amazonaws.com', 'appspot.com',
+    'github.io', 'gitlab.io', 'bitbucket.io', 'pages.dev', 'workers.dev', 'r2.dev',
+    'vercel.app', 'now.sh', 'netlify.app', 'netlify.com', 'web.app', 'firebaseapp.com',
+    'firebaseio.com', 'herokuapp.com', 'herokudns.com', 'azurewebsites.net',
+    'azurestaticapps.net', 'azureedge.net', 'blob.core.windows.net', 'cloudapp.azure.com',
+    'cloudfront.net', 's3.amazonaws.com', 'elb.amazonaws.com', 'compute.amazonaws.com',
+    'appspot.com', 'run.app', 'cloudfunctions.net', 'storage.googleapis.com',
     'myshopify.com', 'wordpress.com', 'blogspot.com', 'fastly.net', 'fly.dev',
-    'onrender.com', 'render.com', 'glitch.me', 'supabase.co',
+    'onrender.com', 'render.com', 'glitch.me', 'supabase.co', 'railway.app',
+    'deno.dev', 'replit.dev', 'replit.app', 'repl.co', 'surge.sh', 'ngrok.io',
+    'ngrok-free.app', 'trycloudflare.com', 'digitaloceanspaces.com', 'ondigitalocean.app',
+    'sourceforge.io', 'readthedocs.io', 'notion.site', 'webflow.io', 'wixsite.com',
+    'squarespace.com', 'tumblr.com', 'substack.com', 'duckdns.org', 'ddns.net',
   };
+
+  /// Matches dynamic regional multi-tenant suffixes in the Public Suffix List
+  /// (e.g., `s3.us-east-1.amazonaws.com`, `execute-api.eu-west-1.amazonaws.com`, `blogspot.co.uk`).
+  static int _dynamicPublicSuffixLength(List<String> labels) {
+    final len = labels.length;
+    if (len >= 4 &&
+        labels[len - 2] == 'amazonaws' &&
+        labels[len - 1] == 'com') {
+      final service = labels[len - 4];
+      if (service == 's3' ||
+          service == 'execute-api' ||
+          service == 's3-website' ||
+          service == 's3-accelerate' ||
+          service == 'elasticbeanstalk') {
+        return 4;
+      }
+    }
+    if (len >= 3 &&
+        labels[len - 2] == 'amazonaws' &&
+        labels[len - 1] == 'com' &&
+        (labels[len - 3].startsWith('s3-') ||
+            labels[len - 3].startsWith('s3.'))) {
+      return 3;
+    }
+    if (len >= 3 && labels[len - 3] == 'blogspot' && labels[len - 1].length == 2) {
+      return 3;
+    }
+    if (len >= 2 && labels[len - 2] == 'blogspot' && labels[len - 1].length == 2) {
+      return 2;
+    }
+    return 0;
+  }
 
   /// Extracts the effective Top-Level Domain plus one label (eTLD+1 / root domain).
   ///
@@ -338,21 +451,24 @@ class BrowserBridgeService with ChangeNotifier {
     final labels = host.split('.');
     if (labels.length <= 1) return host;
 
-    int suffixLength = 1;
+    int suffixLength = _dynamicPublicSuffixLength(labels);
+    if (suffixLength == 0) {
+      suffixLength = 1;
 
-    // Check 3-part suffix candidate (if host has >= 3 labels)
-    if (labels.length >= 3) {
-      final candidate3 = labels.sublist(labels.length - 3).join('.');
-      if (_multiPartSuffixes.contains(candidate3)) {
-        suffixLength = 3;
+      // Check 3-part suffix candidate (if host has >= 3 labels)
+      if (labels.length >= 3) {
+        final candidate3 = labels.sublist(labels.length - 3).join('.');
+        if (_multiPartSuffixes.contains(candidate3)) {
+          suffixLength = 3;
+        }
       }
-    }
 
-    // Check 2-part suffix candidate (if host has >= 2 labels and not already matched)
-    if (suffixLength == 1 && labels.length >= 2) {
-      final candidate2 = labels.sublist(labels.length - 2).join('.');
-      if (_multiPartSuffixes.contains(candidate2)) {
-        suffixLength = 2;
+      // Check 2-part suffix candidate (if host has >= 2 labels and not already matched)
+      if (suffixLength == 1 && labels.length >= 2) {
+        final candidate2 = labels.sublist(labels.length - 2).join('.');
+        if (_multiPartSuffixes.contains(candidate2)) {
+          suffixLength = 2;
+        }
       }
     }
 
@@ -364,13 +480,46 @@ class BrowserBridgeService with ChangeNotifier {
     return labels.sublist(labels.length - (suffixLength + 1)).join('.');
   }
 
+  /// Extracts explicit URI scheme (lowercased), or `null` for schemeless host strings.
+  static String? _extractScheme(String rawUrl) {
+    final trimmed = rawUrl.trim().toLowerCase();
+    final idx = trimmed.indexOf('://');
+    if (idx <= 0) return null;
+    return trimmed.substring(0, idx);
+  }
+
+  static bool _isLoopbackHost(String host) {
+    final h = host.toLowerCase();
+    return h == 'localhost' || h == '127.0.0.1' || h == '::1';
+  }
+
   /// Determines whether [queryUrlOrHost] matches [siteUrlOrHost] using strict canonical
-  /// host matching, subdomain inheritance, and eTLD+1 root domain equivalence.
+  /// host matching, scheme downgrade protection (blocks HTTPS -> HTTP downgrade on non-loopback hosts),
+  /// subdomain inheritance, and eTLD+1 root domain equivalence.
   static bool isDomainMatch(String queryUrlOrHost, String siteUrlOrHost) {
+    final queryScheme = _extractScheme(queryUrlOrHost);
+    final siteScheme = _extractScheme(siteUrlOrHost);
+
+    // Reject non-HTTP(S) schemes when explicitly present
+    if (queryScheme != null && queryScheme != 'http' && queryScheme != 'https') {
+      return false;
+    }
+    if (siteScheme != null && siteScheme != 'http' && siteScheme != 'https') {
+      return false;
+    }
+
     final queryHost = _extractDomain(queryUrlOrHost);
     final siteHost = _extractDomain(siteUrlOrHost);
 
     if (queryHost.isEmpty || siteHost.isEmpty) return false;
+
+    // Prevent HTTPS -> HTTP credential & TOTP downgrade on non-loopback hosts:
+    // If the active page is plaintext HTTP, ONLY match credentials explicitly saved as http://.
+    if (queryScheme == 'http' &&
+        !_isLoopbackHost(queryHost) &&
+        siteScheme != 'http') {
+      return false;
+    }
 
     // 1. Exact canonical host match
     if (queryHost == siteHost) return true;
@@ -537,7 +686,7 @@ class BrowserBridgeService with ChangeNotifier {
         path = path.substring(7); // strip '/api/v1'
       }
 
-      // Status endpoint (public)
+      // Status endpoint (public — intentionally omits autoPairArmed to prevent /pair/auto racing)
       if (path == '/status' && request.method == 'GET') {
         response.statusCode = HttpStatus.ok;
         response.headers.contentType = ContentType.json;
@@ -545,7 +694,6 @@ class BrowserBridgeService with ChangeNotifier {
           jsonEncode({
             'status': isUnlocked() ? 'unlocked' : 'locked',
             'version': currentVersion,
-            'autoPairArmed': isAutoPairArmed,
           }),
         );
         await response.close();
@@ -663,19 +811,26 @@ class BrowserBridgeService with ChangeNotifier {
 
         _autoPairConsumed = true;
         _autoPairExpiresAt = null;
-        _recordPairing(origin);
+        final activeToken = _inDuressMode ? _duressPairingToken : _pairingToken;
+        if (!_inDuressMode) {
+          _recordPairing(origin);
+        }
 
         response.statusCode = HttpStatus.ok;
         response.headers.contentType = ContentType.json;
-        response.write(jsonEncode({'token': _pairingToken}));
+        response.write(jsonEncode({'token': activeToken}));
         await response.close();
         return;
       }
 
-      // Pairing endpoint (SEC-CRIT-1 remediation: requires pairing code verification / desktop approval)
+      // Pairing endpoint (serialized rate-limit + lockout + PIN rotation against 6-digit brute force)
       if (path == '/pair' && request.method == 'POST') {
+        final inDuress = _inDuressMode;
+        final activeToken = inDuress ? _duressPairingToken : _pairingToken;
+        final activeCode = inDuress ? _duressPairingCode : _pairingCode;
         final authHeader = request.headers.value('authorization') ?? request.headers.value('Authorization') ?? '';
-        final hasValidBearer = CryptoService.constantTimeStringEquals(authHeader, 'Bearer $_pairingToken');
+        final hasValidBearer = CryptoService.constantTimeStringEquals(authHeader, 'Bearer $activeToken') ||
+            (inDuress && CryptoService.constantTimeStringEquals(authHeader, 'Bearer $_pairingToken'));
 
         // Require valid extension origin or valid Bearer token for pairing context
         if (!hasValidExtensionOrigin && !hasValidBearer) {
@@ -701,34 +856,88 @@ class BrowserBridgeService with ChangeNotifier {
 
         final code = body['code']?.toString() ?? body['pin']?.toString() ?? '';
 
-        bool isAuthorized = false;
-        if (onPairingApproval != null) {
-          isAuthorized = await onPairingApproval!(code);
-        } else {
-          isAuthorized = code.isNotEmpty &&
-              CryptoService.constantTimeStringEquals(code, _pairingCode);
-        }
+        // Serialize pairing checks so concurrent requests cannot bypass failed-attempt lockout
+        final prevGate = _pairGate;
+        final gateCompleter = Completer<void>();
+        _pairGate = gateCompleter.future;
+        await prevGate;
 
-        if (!isAuthorized && hasValidBearer) {
-          isAuthorized = true;
-        }
+        try {
+          final now = DateTime.now().toUtc();
+          if (!hasValidBearer &&
+              _pairLockoutUntil != null &&
+              now.isBefore(_pairLockoutUntil!)) {
+            final retrySecs = _pairLockoutUntil!.difference(now).inSeconds + 1;
+            response.statusCode = HttpStatus.tooManyRequests;
+            response.headers.set('Retry-After', '$retrySecs');
+            response.headers.contentType = ContentType.json;
+            response.write(jsonEncode({
+              'error': 'Too many failed pairing attempts. Try again in ${retrySecs}s.',
+              'retryAfterSeconds': retrySecs,
+            }));
+            await response.close();
+            return;
+          }
 
-        if (!isAuthorized) {
-          response.statusCode = HttpStatus.unauthorized;
+          bool isAuthorized = false;
+          if (onPairingApproval != null) {
+            isAuthorized = await onPairingApproval!(code);
+          } else {
+            isAuthorized = code.isNotEmpty &&
+                CryptoService.constantTimeStringEquals(code, activeCode);
+          }
+
+          if (!isAuthorized && hasValidBearer) {
+            isAuthorized = true;
+          }
+
+          if (!isAuthorized) {
+            _pairFailedAttempts++;
+            if (_pairFailedAttempts >= maxPairFailedAttempts) {
+              _pairFailedAttempts = 0;
+              _pairLockoutStreak++;
+              final lockoutSeconds = _pairLockoutStreak >= 2 ? 300 : 60;
+              _pairLockoutUntil = now.add(Duration(seconds: lockoutSeconds));
+              if (inDuress) {
+                _duressPairingCode = _generatePairingCode();
+              } else {
+                _pairingCode = _generatePairingCode();
+              }
+              notifyListeners();
+              response.statusCode = HttpStatus.tooManyRequests;
+              response.headers.set('Retry-After', '$lockoutSeconds');
+              response.headers.contentType = ContentType.json;
+              response.write(jsonEncode({
+                'error':
+                    'Too many failed pairing attempts. Pairing PIN rotated; wait ${lockoutSeconds}s.',
+                'retryAfterSeconds': lockoutSeconds,
+              }));
+              await response.close();
+              return;
+            }
+            response.statusCode = HttpStatus.unauthorized;
+            response.headers.contentType = ContentType.json;
+            response.write(jsonEncode({
+              'error': 'Pairing authorization required. Invalid or missing pairing code.',
+            }));
+            await response.close();
+            return;
+          }
+
+          _pairFailedAttempts = 0;
+          _pairLockoutStreak = 0;
+          _pairLockoutUntil = null;
+          if (!inDuress) {
+            _recordPairing(origin);
+          }
+          response.statusCode = HttpStatus.ok;
           response.headers.contentType = ContentType.json;
-          response.write(jsonEncode({
-            'error': 'Pairing authorization required. Invalid or missing pairing code.',
-          }));
+          response.write(jsonEncode({'token': activeToken}));
           await response.close();
           return;
+        } finally {
+          gateCompleter.complete();
         }
-
-        _recordPairing(origin);
-        response.statusCode = HttpStatus.ok;
-        response.headers.contentType = ContentType.json;
-        response.write(jsonEncode({'token': _pairingToken}));
-        await response.close();
-        return;
       }
 
       // Route validation: non-matching routes return 404 Not Found
@@ -739,10 +948,14 @@ class BrowserBridgeService with ChangeNotifier {
         return;
       }
 
-      // Authentication check for protected routes (/query, /capture) using constant-time comparison
+      // Authentication check for protected routes (/query, /capture) using constant-time comparison.
+      // Duress-issued ephemeral tokens are ONLY valid while in duress mode and are rejected on the real vault.
       final authHeader = request.headers.value('authorization') ?? request.headers.value('Authorization') ?? '';
-      final expectedAuth = 'Bearer $_pairingToken';
-      if (!CryptoService.constantTimeStringEquals(authHeader, expectedAuth)) {
+      final matchesRealToken =
+          CryptoService.constantTimeStringEquals(authHeader, 'Bearer $_pairingToken');
+      final matchesDuressToken = _inDuressMode &&
+          CryptoService.constantTimeStringEquals(authHeader, 'Bearer $_duressPairingToken');
+      if (!matchesRealToken && !matchesDuressToken) {
         response.statusCode = HttpStatus.unauthorized;
         response.headers.contentType = ContentType.json;
         response.write(jsonEncode({'error': 'Unauthorized'}));
@@ -794,7 +1007,8 @@ class BrowserBridgeService with ChangeNotifier {
           final siteHost = _extractDomain(item.website);
           if (siteHost.isEmpty) return false;
 
-          return isDomainMatch(queryHost, siteHost);
+          // Pass full URLs so scheme downgrade protection (HTTPS -> HTTP) is strictly enforced
+          return isDomainMatch(queryUrl, item.website);
         }).toList();
 
         // Sort matches: exact host first, subdomain second, sister eTLD+1 third
@@ -808,7 +1022,12 @@ class BrowserBridgeService with ChangeNotifier {
 
         final matches = matchedItems.map((item) {
           String liveTotp = '';
+          int totpPeriod = 30;
           if (item.totpSecret.isNotEmpty) {
+            final parsedOtp = TotpService.parseOtpAuthUri(item.totpSecret);
+            if (parsedOtp != null) {
+              totpPeriod = parsedOtp.period;
+            }
             liveTotp = TotpService.generateCode(item.totpSecret) ?? '';
           }
           return {
@@ -817,6 +1036,7 @@ class BrowserBridgeService with ChangeNotifier {
             'username': item.username,
             'password': item.password,
             'totp': liveTotp,
+            'totpPeriod': totpPeriod,
           };
         }).toList();
 
@@ -869,10 +1089,34 @@ class BrowserBridgeService with ChangeNotifier {
         if (onSaveItem != null && (username.isNotEmpty || password.isNotEmpty)) {
           if (existingItem != null) {
             if (existingItem.password != password) {
+              // Never silently overwrite an existing credential without explicit user confirmation
+              final approved = onConfirmCredentialUpdate != null
+                  ? await onConfirmCredentialUpdate!(existingItem, password)
+                  : false;
+              if (!approved) {
+                response.statusCode = HttpStatus.conflict;
+                response.headers.contentType = ContentType.json;
+                response.write(jsonEncode({
+                  'success': false,
+                  'conflict': true,
+                  'requiresConfirmation': true,
+                  'error': 'Updating an existing credential requires explicit user confirmation.',
+                }));
+                await response.close();
+                return;
+              }
+              final updatedHistory = List<String>.from(existingItem.passwordHistory);
+              if (existingItem.password.isNotEmpty) {
+                updatedHistory.insert(0, existingItem.password);
+                if (updatedHistory.length > 10) {
+                  updatedHistory.removeLast();
+                }
+              }
               final updatedItem = existingItem.copyWith(
                 password: password,
-                passwordLastModified: DateTime.now(),
-                updatedAt: DateTime.now(),
+                passwordHistory: updatedHistory,
+                passwordLastModified: DateTime.now().toUtc(),
+                updatedAt: DateTime.now().toUtc(),
               );
               await onSaveItem!(updatedItem);
             }

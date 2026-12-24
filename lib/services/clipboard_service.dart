@@ -30,6 +30,11 @@ class ClipboardService {
     if (effectiveTimeout > 0) {
       _clearTimer = Timer(Duration(seconds: effectiveTimeout), () async {
         try {
+          final clearedNatively = await NativeBridgeService.clearClipboard(
+            expectedText: text,
+          );
+          if (clearedNatively) return;
+
           final ClipboardData? currentData =
               await Clipboard.getData(Clipboard.kTextPlain);
           if (currentData?.text == text) {

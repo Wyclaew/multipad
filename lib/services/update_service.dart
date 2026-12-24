@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
@@ -14,12 +15,14 @@ class ReleaseAsset {
   final String downloadUrl;
   final int size;
   final String? expectedSha256;
+  final bool isSignatureVerified;
 
   ReleaseAsset({
     required this.name,
     required this.downloadUrl,
     required this.size,
     this.expectedSha256,
+    this.isSignatureVerified = false,
   });
 }
 
@@ -111,11 +114,109 @@ class UpdateService {
   static const String repoOwner = 'Wyclaew';
   static const String repoName = 'multipad';
   static const String currentAppVersion = AppConstants.appVersion;
+  /// Base64-encoded 32-byte Ed25519 release signing public key injected at build time via
+  /// `--dart-define=MULTIPAD_UPDATE_PUBKEY=<base64>`.
+  static const String releaseSigningPublicKeyBase64 = String.fromEnvironment(
+    'MULTIPAD_UPDATE_PUBKEY',
+    defaultValue: '',
+  );
   static String? lastErrorMessage;
 
+  static const Set<String> _allowedUpdateHosts = <String>{
+    'api.github.com',
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+    'github-releases.githubusercontent.com',
+  };
+
+  /// Validates that an update metadata or download URL uses HTTPS on an allowlisted
+  /// GitHub release host without embedded userinfo credentials.
+  static bool isAllowedUpdateUrl(String rawUrl, {bool allowTestHost = false}) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || uri.scheme.toLowerCase() != 'https') {
+      return false;
+    }
+    if (uri.userInfo.isNotEmpty || uri.host.isEmpty) return false;
+    final host = uri.host.toLowerCase();
+    if (_allowedUpdateHosts.contains(host)) return true;
+    if (allowTestHost && host == 'example.invalid') return true;
+    return false;
+  }
+
+  /// Sends a GET request while enforcing [isAllowedUpdateUrl] on the initial URL
+  /// and on every HTTP redirect hop (up to 5 hops).
+  static Future<http.StreamedResponse> _sendValidatedGet(
+    http.Client client,
+    String rawUrl, {
+    required Map<String, String> headers,
+    required Duration timeout,
+    required bool allowTestHost,
+  }) async {
+    var currentUrl = rawUrl.trim();
+    for (var hop = 0; hop <= 5; hop++) {
+      if (!isAllowedUpdateUrl(currentUrl, allowTestHost: allowTestHost)) {
+        throw Exception(
+          'Güvenlik hatası: İzin verilmeyen güncelleme adresi engellendi ($currentUrl).',
+        );
+      }
+      final uri = Uri.parse(currentUrl);
+      final req = http.Request('GET', uri)
+        ..followRedirects = false
+        ..headers.addAll(headers);
+      final res = await client.send(req).timeout(timeout);
+      if (res.statusCode == 301 ||
+          res.statusCode == 302 ||
+          res.statusCode == 303 ||
+          res.statusCode == 307 ||
+          res.statusCode == 308) {
+        final loc = res.headers['location'];
+        await res.stream.drain<void>();
+        if (loc == null || loc.trim().isEmpty) {
+          throw Exception('Geçersiz güncelleme yönlendirmesi.');
+        }
+        currentUrl = uri.resolve(loc.trim()).toString();
+        continue;
+      }
+      return res;
+    }
+    throw Exception('Çok fazla güncelleme yönlendirmesi.');
+  }
+
+  /// Verifies an Ed25519 signature over [messageBytes]. Fails closed (`false`) on any malformed input.
+  static Future<bool> verifyEd25519Signature({
+    required List<int> messageBytes,
+    required String signatureBase64,
+    required String publicKeyBase64,
+  }) async {
+    try {
+      final pubBytes = base64Decode(publicKeyBase64.trim());
+      final sigBytes = base64Decode(signatureBase64.trim());
+      if (pubBytes.length != 32 || sigBytes.length != 64) {
+        return false;
+      }
+      final ed25519 = Ed25519();
+      final pubKey = SimplePublicKey(pubBytes, type: KeyPairType.ed25519);
+      return await ed25519.verify(
+        messageBytes,
+        signature: Signature(sigBytes, publicKey: pubKey),
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Queries GitHub Releases API to check if a newer release exists and resolves SHA-256 digests.
-  static Future<UpdateInfo?> checkForUpdate({String? customToken}) async {
+  static Future<UpdateInfo?> checkForUpdate({
+    String? customToken,
+    @visibleForTesting String? signingPublicKeyBase64Override,
+    @visibleForTesting http.Client? httpClient,
+  }) async {
     lastErrorMessage = null;
+    final ownsClient = httpClient == null;
+    final client = httpClient ?? http.Client();
     try {
       final url = Uri.parse(
         'https://api.github.com/repos/$repoOwner/$repoName/releases/latest',
@@ -128,7 +229,7 @@ class UpdateService {
         headers['Authorization'] = 'Bearer ${customToken.trim()}';
       }
 
-      final response = await http.get(url, headers: headers).timeout(const Duration(seconds: 8));
+      final response = await client.get(url, headers: headers).timeout(const Duration(seconds: 8));
 
       if (response.statusCode != 200) {
         if (response.statusCode == 404) {
@@ -148,32 +249,68 @@ class UpdateService {
       final rawTag = data['tag_name'] as String? ?? '';
       final releaseNotes =
           data['body'] as String? ?? 'Yeni sürüm yayınlandı.';
-      final htmlUrl = data['html_url'] as String? ??
-          'https://github.com/$repoOwner/$repoName/releases';
+      final rawHtmlUrl = data['html_url'] as String? ?? '';
+      final htmlUrl = isAllowedUpdateUrl(rawHtmlUrl, allowTestHost: httpClient != null)
+          ? rawHtmlUrl
+          : 'https://github.com/$repoOwner/$repoName/releases';
 
-      final cleanLatest = rawTag.replaceAll('v', '').split('+').first.trim();
-      final cleanCurrent =
-          currentAppVersion.replaceAll('v', '').split('+').first.trim();
+      final cleanLatest =
+          rawTag.trim().replaceFirst(RegExp(r'^[vV]'), '').split('+').first.trim();
+      final cleanCurrent = currentAppVersion
+          .trim()
+          .replaceFirst(RegExp(r'^[vV]'), '')
+          .split('+')
+          .first
+          .trim();
       final bool isNewer = isVersionNewer(cleanLatest, cleanCurrent);
 
-      // Parse SHA256SUMS.txt if present in release assets
+      // Parse SHA256SUMS.txt (and Ed25519 signature SHA256SUMS.TXT.SIG) if present
       final Map<String, String> shaSums = {};
+      var sumsSignatureVerified = false;
+      final allowTestHost = httpClient != null;
+      final effectivePubKey =
+          (signingPublicKeyBase64Override ?? releaseSigningPublicKeyBase64).trim();
       final rawAssets = (data['assets'] as List<dynamic>?) ?? const [];
       String? shaSumsUrl;
+      String? shaSumsSigUrl;
       for (final raw in rawAssets) {
         final name = (raw['name'] as String? ?? '').trim();
-        if (name.toUpperCase() == 'SHA256SUMS.TXT') {
+        final upper = name.toUpperCase();
+        if (upper == 'SHA256SUMS.TXT') {
           shaSumsUrl = raw['browser_download_url'] as String?;
-          break;
+        } else if (upper == 'SHA256SUMS.TXT.SIG') {
+          shaSumsSigUrl = raw['browser_download_url'] as String?;
         }
       }
-      if (shaSumsUrl != null && shaSumsUrl.isNotEmpty) {
+      if (shaSumsUrl != null &&
+          shaSumsUrl.isNotEmpty &&
+          isAllowedUpdateUrl(shaSumsUrl, allowTestHost: allowTestHost)) {
         try {
-          final sumsRes = await http
+          final sumsRes = await client
               .get(Uri.parse(shaSumsUrl))
               .timeout(const Duration(seconds: 6));
           if (sumsRes.statusCode == 200) {
-            shaSums.addAll(parseSha256Sums(sumsRes.body));
+            if (effectivePubKey.isNotEmpty) {
+              if (shaSumsSigUrl != null &&
+                  shaSumsSigUrl.isNotEmpty &&
+                  isAllowedUpdateUrl(shaSumsSigUrl, allowTestHost: allowTestHost)) {
+                final sigRes = await client
+                    .get(Uri.parse(shaSumsSigUrl))
+                    .timeout(const Duration(seconds: 6));
+                if (sigRes.statusCode == 200) {
+                  sumsSignatureVerified = await verifyEd25519Signature(
+                    messageBytes: sumsRes.bodyBytes,
+                    signatureBase64: sigRes.body.trim(),
+                    publicKeyBase64: effectivePubKey,
+                  );
+                }
+              }
+              if (sumsSignatureVerified) {
+                shaSums.addAll(parseSha256Sums(sumsRes.body));
+              }
+            } else {
+              shaSums.addAll(parseSha256Sums(sumsRes.body));
+            }
           }
         } catch (_) {}
       }
@@ -181,18 +318,30 @@ class UpdateService {
       final List<ReleaseAsset> assets = [];
       for (final asset in rawAssets) {
         final name = asset['name'] as String? ?? '';
-        if (name.toUpperCase() == 'SHA256SUMS.TXT') continue;
-        String? digest = asset['digest'] as String?;
-        if (digest != null && digest.startsWith('sha256:')) {
-          digest = digest.substring('sha256:'.length).toLowerCase();
+        final upper = name.toUpperCase();
+        if (upper == 'SHA256SUMS.TXT' || upper == 'SHA256SUMS.TXT.SIG') continue;
+        final downloadUrl = asset['browser_download_url'] as String? ?? '';
+        if (!isAllowedUpdateUrl(downloadUrl, allowTestHost: allowTestHost)) {
+          continue;
+        }
+        String? digest;
+        if (effectivePubKey.isNotEmpty) {
+          // When a release signing public key is configured, NEVER trust unsigned API digests.
+          digest = sumsSignatureVerified ? shaSums[name] : null;
         } else {
-          digest = shaSums[name];
+          final rawDigest = asset['digest'] as String?;
+          if (rawDigest != null && rawDigest.startsWith('sha256:')) {
+            digest = rawDigest.substring('sha256:'.length).toLowerCase();
+          } else {
+            digest = shaSums[name];
+          }
         }
         assets.add(ReleaseAsset(
           name: name,
-          downloadUrl: asset['browser_download_url'] as String? ?? '',
+          downloadUrl: downloadUrl,
           size: asset['size'] as int? ?? 0,
           expectedSha256: digest,
+          isSignatureVerified: sumsSignatureVerified && shaSums.containsKey(name),
         ));
       }
 
@@ -216,6 +365,10 @@ class UpdateService {
       debugPrint('Update check error: $e');
       lastErrorMessage = 'Güncelleme denetlenirken hata oluştu: $e';
       return null;
+    } finally {
+      if (ownsClient) {
+        client.close();
+      }
     }
   }
 
@@ -227,6 +380,7 @@ class UpdateService {
     void Function(String status)? onStatus,
     bool inPlace = false,
     bool installImmediately = true,
+    bool requireChecksum = true,
     @visibleForTesting http.Client? httpClient,
     @visibleForTesting Future<Directory> Function()? tempDirProvider,
     @visibleForTesting
@@ -238,15 +392,31 @@ class UpdateService {
       throw Exception('Web platformunda otomatik güncelleme desteklenmez.');
     }
 
+    final allowTestHost = httpClient != null;
+    if (!isAllowedUpdateUrl(asset.downloadUrl, allowTestHost: allowTestHost)) {
+      throw Exception(
+        'Güvenlik hatası: İzin verilmeyen güncelleme indirme adresi engellendi.',
+      );
+    }
+
+    final hasExpectedSha =
+        asset.expectedSha256 != null && asset.expectedSha256!.trim().isNotEmpty;
+
     onStatus?.call('${asset.name} indiriliyor...');
     final tmpDir = await (tempDirProvider != null
         ? tempDirProvider()
         : getTemporaryDirectory());
     final safeFileName = p.basename(asset.name);
-    final destFile = File(p.join(tmpDir.path, 'multipad_update_$safeFileName'));
+    // Stage Android APKs inside dedicated cacheDir/apk_updates/ matching restricted FileProvider file_paths.xml.
+    final bool isAndroidApk = !kIsWeb &&
+        isMacOsOverride != true &&
+        Platform.isAndroid &&
+        safeFileName.toLowerCase().endsWith('.apk');
+    final stagingDir = isAndroidApk
+        ? await Directory(p.join(tmpDir.path, 'apk_updates')).create(recursive: true)
+        : tmpDir;
+    final destFile = File(p.join(stagingDir.path, 'multipad_update_$safeFileName'));
     bool usedCachedFile = false;
-    final hasExpectedSha =
-        asset.expectedSha256 != null && asset.expectedSha256!.isNotEmpty;
 
     // Cache verification: if file exists and SHA-256 matches, reuse it directly
     if (destFile.existsSync()) {
@@ -254,7 +424,10 @@ class UpdateService {
         try {
           final existingBytes = await destFile.readAsBytes();
           final existingSha = CryptoService.sha256HexBytes(existingBytes).toLowerCase();
-          if (existingSha == asset.expectedSha256!.toLowerCase()) {
+          if (CryptoService.constantTimeStringEquals(
+            existingSha,
+            asset.expectedSha256!.toLowerCase(),
+          )) {
             usedCachedFile = true;
             onStatus?.call('Doğrulanmış dosya önbellekten yükleniyor...');
             onProgress?.call(1.0);
@@ -270,10 +443,13 @@ class UpdateService {
       final ownsClient = httpClient == null;
       final client = httpClient ?? http.Client();
       try {
-        final request = http.Request('GET', Uri.parse(asset.downloadUrl));
-        request.headers['User-Agent'] = 'MultiPad-Updater';
-        final response =
-            await client.send(request).timeout(const Duration(seconds: 30));
+        final response = await _sendValidatedGet(
+          client,
+          asset.downloadUrl,
+          headers: const {'User-Agent': 'MultiPad-Updater'},
+          timeout: const Duration(seconds: 30),
+          allowTestHost: allowTestHost,
+        );
         if (response.statusCode != 200) {
           throw Exception('İndirme başarısız (HTTP ${response.statusCode}).');
         }
@@ -304,12 +480,20 @@ class UpdateService {
       final fileBytes = await destFile.readAsBytes();
       final actualSha = CryptoService.sha256HexBytes(fileBytes).toLowerCase();
       if (hasExpectedSha) {
-        if (actualSha != asset.expectedSha256!.toLowerCase()) {
+        if (!CryptoService.constantTimeStringEquals(
+          actualSha,
+          asset.expectedSha256!.toLowerCase(),
+        )) {
           await destFile.delete();
           throw Exception(
             'SHA-256 doğrulama hatası! İndirilen dosya bozuk veya değiştirilmiş olabilir.',
           );
         }
+      } else if (requireChecksum) {
+        await destFile.delete();
+        throw Exception(
+          'Güvenlik hatası: İndirilen güncelleme için SHA-256 bütünlük özeti sağlanmadı.',
+        );
       }
     }
 
@@ -345,6 +529,7 @@ class UpdateService {
         return installWindowsInPlace(
           destFile.path,
           shaNote: shaNote,
+          expectedSha256: asset.expectedSha256,
           detachedStarter: detachedProcessStarter,
           tempDirProvider: tempDirProvider,
         );
@@ -352,12 +537,14 @@ class UpdateService {
       if (destFile.path.toLowerCase().endsWith('.exe')) {
         await _launchWindowsInstaller(
           destFile.path,
+          expectedSha256: asset.expectedSha256,
           detachedStarter: detachedProcessStarter,
           tempDirProvider: tempDirProvider,
         );
       } else {
         await _launchWindowsUpdater(
           destFile.path,
+          expectedSha256: asset.expectedSha256,
           detachedStarter: detachedProcessStarter,
           tempDirProvider: tempDirProvider,
         );
@@ -494,7 +681,6 @@ if [ -z "\$SRC_APP" ] || [ ! -d "\$SRC_APP" ]; then
 fi
 
 xattr -dr com.apple.quarantine "\$SRC_APP" 2>/dev/null || true
-xattr -cr "\$SRC_APP" 2>/dev/null || true
 
 TARGET_DIR=\$(dirname "\$TARGET")
 
@@ -545,16 +731,22 @@ if try_unprivileged_install >> "\$LOG_FILE" 2>&1; then
   exit 0
 fi
 
-log "Staging app in temp directory for elevated update..."
+log "Staging app in private temp directory for elevated update..."
+umask 077
 STAGE_TMP=\$(mktemp -d "\${TMPDIR:-/tmp}/multipad_stage.XXXXXX")
+chmod 700 "\$STAGE_TMP" 2>/dev/null || true
 STAGE_APP="\$STAGE_TMP/\$(basename "\$TARGET")"
 if ditto "\$SRC_APP" "\$STAGE_APP" >> "\$LOG_FILE" 2>&1; then
   xattr -dr com.apple.quarantine "\$STAGE_APP" 2>/dev/null || true
-  if osascript - "\$STAGE_APP" "\$TARGET" <<'APPLESCRIPT' >> "\$LOG_FILE" 2>&1
+  # Compute a cryptographic SHA-256 tree digest of the staged bundle BEFORE prompting for admin
+  # credentials, and re-verify it inside root-owned 0700 storage to close same-user->root TOCTOU.
+  STAGE_HASH=\$(cd "\$STAGE_APP" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256 | awk '{print \$1}')
+  if [ -n "\$STAGE_HASH" ] && osascript - "\$STAGE_APP" "\$TARGET" "\$STAGE_HASH" <<'APPLESCRIPT' >> "\$LOG_FILE" 2>&1
 on run argv
   set srcApp to item 1 of argv
   set dstApp to item 2 of argv
-  do shell script "src=" & quoted form of srcApp & "; dst=" & quoted form of dstApp & "; bak=\\"\$(dirname \\"\$dst\\")/.MultiPad_old_\$\$.app\\"; rm -rf \\"\$bak\\"; had_dst=0; if [ -e \\"\$dst\\" ]; then mv \\"\$dst\\" \\"\$bak\\" && had_dst=1 || exit 1; fi; if ditto \\"\$src\\" \\"\$dst\\"; then rm -rf \\"\$bak\\" 2>/dev/null || true; { xattr -dr com.apple.quarantine \\"\$dst\\" 2>/dev/null || true; }; else if [ \\"\$had_dst\\" -eq 1 ] && [ -e \\"\$bak\\" ]; then rm -rf \\"\$dst\\" 2>/dev/null || true; mv \\"\$bak\\" \\"\$dst\\" 2>/dev/null || true; else rm -rf \\"\$dst\\" 2>/dev/null || true; fi; exit 1; fi" with administrator privileges
+  set expectedHash to item 3 of argv
+  do shell script "umask 077; src=" & quoted form of srcApp & "; dst=" & quoted form of dstApp & "; exp=" & quoted form of expectedHash & "; if [ -L \\"\$src\\" ] || [ -L \\"\$dst\\" ]; then exit 1; fi; elev_tmp=\$(mktemp -d \\"\${TMPDIR:-/tmp}/multipad_elev.XXXXXX\\") || exit 1; chmod 700 \\"\$elev_tmp\\" 2>/dev/null || true; cleanup_elev() { rm -rf \\"\$elev_tmp\\" 2>/dev/null || true; }; trap cleanup_elev EXIT; elev_app=\\"\$elev_tmp/MultiPad.app\\"; ditto \\"\$src\\" \\"\$elev_app\\" || exit 1; actual=\$(cd \\"\$elev_app\\" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256 | awk '{print \$1}'); if [ -z \\"\$actual\\" ] || [ \\"\$actual\\" != \\"\$exp\\" ]; then exit 1; fi; bak=\\"\$(dirname \\"\$dst\\")/.MultiPad_old_\$\$.app\\"; rm -rf \\"\$bak\\"; had_dst=0; if [ -e \\"\$dst\\" ]; then mv \\"\$dst\\" \\"\$bak\\" && had_dst=1 || exit 1; fi; if ditto \\"\$elev_app\\" \\"\$dst\\"; then rm -rf \\"\$bak\\" 2>/dev/null || true; { xattr -dr com.apple.quarantine \\"\$dst\\" 2>/dev/null || true; }; else if [ \\"\$had_dst\\" -eq 1 ] && [ -e \\"\$bak\\" ]; then rm -rf \\"\$dst\\" 2>/dev/null || true; mv \\"\$bak\\" \\"\$dst\\" 2>/dev/null || true; else rm -rf \\"\$dst\\" 2>/dev/null || true; fi; exit 1; fi" with administrator privileges
 end run
 APPLESCRIPT
   then
@@ -615,6 +807,7 @@ exit 1
   static Future<String> installWindowsInPlace(
     String installerOrZipPath, {
     String shaNote = '',
+    String? expectedSha256,
     Future<void> Function(String executable, List<String> arguments)?
         detachedStarter,
     int? processPid,
@@ -624,6 +817,7 @@ exit 1
     if (installerOrZipPath.toLowerCase().endsWith('.exe')) {
       await _launchWindowsInstaller(
         installerOrZipPath,
+        expectedSha256: expectedSha256,
         detachedStarter: detachedStarter,
         processPid: processPid,
         tempDirProvider: tempDirProvider,
@@ -631,6 +825,7 @@ exit 1
     } else {
       await _launchWindowsUpdater(
         installerOrZipPath,
+        expectedSha256: expectedSha256,
         detachedStarter: detachedStarter,
         processPid: processPid,
         tempDirProvider: tempDirProvider,
@@ -644,6 +839,7 @@ exit 1
 
   static Future<void> _launchWindowsInstaller(
     String installerPath, {
+    String? expectedSha256,
     Future<void> Function(String executable, List<String> arguments)?
         detachedStarter,
     int? processPid,
@@ -656,14 +852,26 @@ exit 1
         .path;
     final scriptFile = File(p.join(tmpDir, 'multipad_run_installer.ps1'));
     final psInstaller = _psQuote(installerPath);
+    final psExpectedSha =
+        expectedSha256 != null && expectedSha256.trim().isNotEmpty
+            ? _psQuote(expectedSha256.trim().toLowerCase())
+            : "''";
 
     final psScript = '''
-\$ErrorActionPreference = 'SilentlyContinue'
+\$ErrorActionPreference = 'Stop'
 if ($currentPid -gt 0) {
   Wait-Process -Id $currentPid -Timeout 15 -ErrorAction SilentlyContinue
 }
 Start-Sleep -Milliseconds 500
-Start-Process -FilePath $psInstaller -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS'
+\$installer = $psInstaller
+\$expectedSha = $psExpectedSha
+if (\$expectedSha -ne '') {
+  \$actualSha = (Get-FileHash -LiteralPath \$installer -Algorithm SHA256).Hash.ToLowerInvariant()
+  if (\$actualSha -ne \$expectedSha) {
+    throw 'SHA-256 verification failed prior to installer launch.'
+  }
+}
+Start-Process -FilePath \$installer -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS'
 ''';
     await scriptFile.writeAsString(psScript);
     if (detachedStarter != null) {
@@ -723,6 +931,7 @@ Start-Process -FilePath $psInstaller -ArgumentList '/SILENT', '/CLOSEAPPLICATION
 
   static Future<void> _launchWindowsUpdater(
     String zipPath, {
+    String? expectedSha256,
     Future<void> Function(String executable, List<String> arguments)?
         detachedStarter,
     int? processPid,
@@ -742,6 +951,10 @@ Start-Process -FilePath $psInstaller -ArgumentList '/SILENT', '/CLOSEAPPLICATION
     final psZip = _psQuote(zipPath);
     final psExeDir = _psQuote(exeDir);
     final psExePath = _psQuote(exePath);
+    final psExpectedSha =
+        expectedSha256 != null && expectedSha256.trim().isNotEmpty
+            ? _psQuote(expectedSha256.trim().toLowerCase())
+            : "''";
 
     final psScript = '''
 \$ErrorActionPreference = 'Stop'
@@ -753,10 +966,47 @@ Start-Sleep -Milliseconds 600
 \$zipPath = $psZip
 \$exeDir = $psExeDir
 \$exePath = $psExePath
+\$expectedSha = $psExpectedSha
+if (\$expectedSha -ne '') {
+  \$actualSha = (Get-FileHash -LiteralPath \$zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  if (\$actualSha -ne \$expectedSha) {
+    throw 'SHA-256 verification failed prior to ZIP extraction.'
+  }
+}
 if (Test-Path -LiteralPath \$extractDir) { Remove-Item -LiteralPath \$extractDir -Recurse -Force }
-Expand-Archive -LiteralPath \$zipPath -DestinationPath \$extractDir -Force
-\$srcRoot = \$extractDir
-\$nestedExe = Get-ChildItem -LiteralPath \$extractDir -Filter 'multipad.exe' -Recurse | Select-Object -First 1
+New-Item -ItemType Directory -Force -Path \$extractDir | Out-Null
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+\$extractRoot = [System.IO.Path]::GetFullPath(\$extractDir)
+\$extractRootWithSep = if (\$extractRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { \$extractRoot } else { \$extractRoot + [System.IO.Path]::DirectorySeparatorChar }
+\$archive = [System.IO.Compression.ZipFile]::OpenRead(\$zipPath)
+try {
+  foreach (\$entry in \$archive.Entries) {
+    \$entryName = \$entry.FullName
+    if ([string]::IsNullOrWhiteSpace(\$entryName)) { continue }
+    if ([System.IO.Path]::IsPathRooted(\$entryName) -or \$entryName.Contains(':')) {
+      throw "Zip Slip blocked (rooted entry): \$entryName"
+    }
+    \$unixMode = (\$entry.ExternalAttributes -shr 16) -band 0xF000
+    if (\$unixMode -eq 0xA000) {
+      throw "Zip Slip blocked (symlink entry): \$entryName"
+    }
+    \$destPath = [System.IO.Path]::GetFullPath((Join-Path \$extractRoot \$entryName))
+    if (-not \$destPath.StartsWith(\$extractRootWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
+      throw "Zip Slip blocked (path traversal): \$entryName"
+    }
+    if (\$entryName.EndsWith('/') -or \$entryName.EndsWith('\\')) {
+      New-Item -ItemType Directory -Force -Path \$destPath | Out-Null
+    } else {
+      \$parentDir = [System.IO.Path]::GetDirectoryName(\$destPath)
+      if (\$parentDir) { New-Item -ItemType Directory -Force -Path \$parentDir | Out-Null }
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile(\$entry, \$destPath, \$true)
+    }
+  }
+} finally {
+  \$archive.Dispose()
+}
+\$srcRoot = \$extractRoot
+\$nestedExe = Get-ChildItem -LiteralPath \$extractRoot -Filter 'multipad.exe' -Recurse | Select-Object -First 1
 if (\$nestedExe) { \$srcRoot = \$nestedExe.Directory.FullName }
 Copy-Item -Path (Join-Path \$srcRoot '*') -Destination \$exeDir -Recurse -Force
 Start-Process -FilePath \$exePath
@@ -779,19 +1029,39 @@ Start-Process -FilePath \$exePath
     }
   }
 
-  /// Compares semantic version strings e.g. "1.1.0" vs "1.0.4"
+  /// Compares semantic version strings e.g. "1.1.0" vs "1.0.4", safely handling
+  /// optional leading `v`/`V`, `+build` metadata, and `-prerelease` suffixes.
   static bool isVersionNewer(String latest, String current) {
     try {
-      final lParts =
-          latest.split('.').map((e) => int.tryParse(e) ?? 0).toList();
-      final cParts =
-          current.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+      String stripMeta(String v) =>
+          v.trim().replaceFirst(RegExp(r'^[vV]'), '').split('+').first.trim();
 
-      for (int i = 0; i < 3; i++) {
+      final cleanLatest = stripMeta(latest);
+      final cleanCurrent = stripMeta(current);
+
+      final latestSplit = cleanLatest.split('-');
+      final currentSplit = cleanCurrent.split('-');
+      final lCore = latestSplit.first;
+      final cCore = currentSplit.first;
+      final lPre = latestSplit.length > 1 ? latestSplit.sublist(1).join('-') : '';
+      final cPre = currentSplit.length > 1 ? currentSplit.sublist(1).join('-') : '';
+
+      final lParts = lCore.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+      final cParts = cCore.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+      final maxLen = lParts.length > cParts.length ? lParts.length : cParts.length;
+
+      for (int i = 0; i < (maxLen < 3 ? 3 : maxLen); i++) {
         final l = i < lParts.length ? lParts[i] : 0;
         final c = i < cParts.length ? cParts[i] : 0;
         if (l > c) return true;
         if (l < c) return false;
+      }
+
+      // Same core version: stable release > prerelease (e.g. 1.7.0 > 1.7.0-dev.1)
+      if (lPre.isEmpty && cPre.isNotEmpty) return true;
+      if (lPre.isNotEmpty && cPre.isEmpty) return false;
+      if (lPre.isNotEmpty && cPre.isNotEmpty) {
+        return lPre.compareTo(cPre) > 0;
       }
       return false;
     } catch (_) {

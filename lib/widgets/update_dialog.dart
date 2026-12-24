@@ -68,8 +68,12 @@ class _UpdateDialogState extends State<UpdateDialog> {
   }
 
   Future<void> _openExternalUrl(String rawUrl) async {
-    final uri = Uri.tryParse(rawUrl);
-    if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) return;
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null ||
+        (uri.scheme != 'https' && uri.scheme != 'http') ||
+        uri.host.isEmpty) {
+      return;
+    }
     final auth = _tryReadAuth(context);
     if (auth != null) {
       await auth.runWithoutAutoLockUntilResumed(
@@ -345,11 +349,23 @@ class _UpdateDialogState extends State<UpdateDialog> {
                       ),
                     _MetaBadge(
                       icon: hasExpectedSha
-                          ? Icons.verified_user_rounded
+                          ? (_isReadyToInstall
+                              ? Icons.verified_user_rounded
+                              : Icons.verified_outlined)
                           : Icons.info_outline_rounded,
-                      label: hasExpectedSha
-                          ? l10n.tr('SHA-256 Doğrulandı', 'SHA-256 Verified')
-                          : l10n.tr('SHA-256 Özeti Yok', 'No SHA-256 Digest'),
+                      label: !hasExpectedSha
+                          ? l10n.tr('SHA-256 Özeti Yok', 'No SHA-256 Digest')
+                          : _isReadyToInstall
+                              ? l10n.tr('SHA-256 Doğrulandı', 'SHA-256 Verified')
+                              : asset.isSignatureVerified
+                                  ? l10n.tr(
+                                      'İmzalı SHA-256 Hazır',
+                                      'Signed SHA-256 Ready',
+                                    )
+                                  : l10n.tr(
+                                      'SHA-256 Doğrulaması Hazır',
+                                      'SHA-256 Check Ready',
+                                    ),
                       backgroundColor: hasExpectedSha
                           ? Colors.green.withValues(alpha: isDark ? 0.16 : 0.1)
                           : Colors.orange.withValues(alpha: isDark ? 0.16 : 0.1),
