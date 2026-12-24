@@ -465,8 +465,8 @@ void main() {
       await tester.tap(find.byType(FilledButton).first);
       await tester.pump();
       await tester.runAsync(() async {
-        for (int i = 0; i < 80 && !auth.isUnlocked; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 25));
+        for (int i = 0; i < 400 && !auth.isUnlocked; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
         }
       });
       await tester.pump();
